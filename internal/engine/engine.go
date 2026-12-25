@@ -133,6 +133,13 @@ type Options struct {
 	HTTPSPort, HTTPPort int
 }
 
+func engineCachePolicy() resolver.CachePolicy {
+	cp := resolver.DefaultCachePolicy(20000)
+	cp.StaleEnabled = false // node egress must never serve stale destination IPs
+	cp.ECSEnabled = false
+	return cp
+}
+
 // New creates an engine with nothing running.
 func New(o Options) *Engine {
 	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, usage: map[string]int64{}}
@@ -146,7 +153,7 @@ func New(o Options) *Engine {
 		e.l7Ports[1] = o.HTTPPort
 	}
 	e.cfg.Store(&compiled{groups: map[int64]*GroupConf{}, clients: map[netip.Addr]*ClientConf{}})
-	r, _ := resolver.New(nil, 20000)
+	r, _ := resolver.NewWithPolicy(nil, engineCachePolicy(), "node-egress")
 	e.res.Store(r)
 	e.l4 = newL4(o.Log)
 	if o.Geo != nil {
@@ -223,7 +230,10 @@ func (e *Engine) apply(cfg Config) error {
 			bps int64
 		}{p.Masked(), t.Bps})
 	}
-	if r, err := resolver.New(cfg.Upstreams, 20000); err == nil {
+	egress := fmt.Sprintf("node-%d-egress", cfg.NodeID)
+	if cur := e.res.Load(); cur != nil {
+		_ = cur.Reconfigure(cfg.Upstreams, engineCachePolicy(), egress)
+	} else if r, err := resolver.NewWithPolicy(cfg.Upstreams, engineCachePolicy(), egress); err == nil {
 		e.res.Store(r)
 	}
 	e.cfg.Store(c)
@@ -294,6 +304,13 @@ func (e *Engine) Stats() Stats {
 func (e *Engine) Close() {
 	e.setL7(false)
 	e.l4.close()
+}
+
+// FlushCache clears this engine's egress DNS cache.
+func (e *Engine) FlushCache() {
+	if r := e.res.Load(); r != nil {
+		_ = r.FlushCache("all")
+	}
 }
 
 func (e *Engine) addUsage(ip string, n int64) {

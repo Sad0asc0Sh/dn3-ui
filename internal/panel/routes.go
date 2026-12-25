@@ -252,7 +252,8 @@ func (w *webServer) routes() []route {
 			[]param{
 				p("listeners", "body", "object[]", false, `every listener: {"proto": "udp", "tcp", "dot", "doh" or "doq", "ip": "0.0.0.0", "port": 53, "path": "/dns-query" (doh), "enabled": true}; doh port 0 is the panel port`),
 				p("upstreams", "body", "string[]", false, "like 9.9.9.9, tls://8.8.8.8 or https://1.1.1.1/dns-query"),
-				p("cache", "body", "boolean", false, ""), p("ttl", "body", "integer", false, "TTL of forwarded answers in seconds (1 to 86400)"),
+				p("cache", "body", "boolean", false, ""), p("cache_policy", "body", "object", false, `Safe Cache Core settings: {"mode": "safe"|"legacy"|"off", "max_entries": 50000, "max_ttl": 3600, "neg_max_ttl": 60, "error_ttl": 5, "stale_enabled": false, "ecs_enabled": false}`),
+				p("ttl", "body", "integer", false, "TTL of forwarded answers in seconds (1 to 86400)"),
 			}, `{"upstreams": ["https://1.1.1.1/dns-query", "tls://8.8.8.8"], "cache": true, "ttl": 60}`),
 		section("geo", "Geo file settings", "", []param{p("interval_h", "body", "integer", false, "hours between update checks, 0 for never")}, `{"interval_h": 24}`),
 		section("telegram", "Telegram", "Alerts and backups through a Telegram bot. POST /telegram/test checks them.",
@@ -273,6 +274,10 @@ func (w *webServer) routes() []route {
 		dnsAction("start", "Start the DNS server", "Starts it after a stop."),
 		dnsAction("stop", "Stop the DNS server", "Clients get no answers until it starts again; it stays stopped across restarts."),
 		dnsAction("restart", "Restart the DNS server", "Opens every listener again."),
+		{Method: "POST", Path: "/dns/cache/flush", Group: "DNS server", Title: "Flush DNS cache", Auth: admin,
+			Desc:   "Atomically invalidates and clears one Safe Cache partition (direct, direct_cdn, engine, negative, error) or all partitions.",
+			Params: []param{p("partition", "body", "string", false, "all (default), direct, direct_cdn, engine, negative or error")},
+			Body:   `{"partition": "all"}`, Returns: `{"ok": true, "partition": "all", "cache_stats": {...}}`, h: w.dnsCacheFlush},
 
 		// ---- SSL, geo files, backup, Telegram ----
 		{Method: "POST", Path: "/ssl/obtain", Group: "Settings", Title: "Get the certificate", Auth: admin, Desc: "Gets a Let's Encrypt certificate (or loads the custom files) with the SSL settings. Takes up to 3 minutes. reload: the panel moved to https.",

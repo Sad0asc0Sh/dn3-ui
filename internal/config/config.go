@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -43,11 +44,12 @@ type Listener struct {
 
 // DNS is Settings > DNS Server.
 type DNS struct {
-	Listeners []Listener `json:"listeners"`
-	Upstreams []string   `json:"upstreams"`
-	Cache     bool       `json:"cache"`
-	Stopped   bool       `json:"stopped"` // stopped from the panel, stays stopped across restarts
-	TTL       int        `json:"ttl"`     // TTL of proxied answers, seconds
+	Listeners   []Listener           `json:"listeners"`
+	Upstreams   []string             `json:"upstreams"`
+	Cache       bool                 `json:"cache"`
+	CachePolicy resolver.CachePolicy `json:"cache_policy,omitempty"`
+	Stopped     bool                 `json:"stopped"` // stopped from the panel, stays stopped across restarts
+	TTL         int                  `json:"ttl"`     // TTL of proxied answers, seconds
 }
 
 // Geo is Settings > Geo files.
@@ -109,9 +111,10 @@ func DefaultDNS() DNS {
 			{Proto: "doh", IP: "0.0.0.0", Port: 0, Path: "/dns-query", Enabled: false},
 			{Proto: "doq", IP: "0.0.0.0", Port: 853, Enabled: false},
 		},
-		Upstreams: []string{"https://1.1.1.1/dns-query", "tls://8.8.8.8", "9.9.9.9"},
-		Cache:     true,
-		TTL:       60,
+		Upstreams:   []string{"https://1.1.1.1/dns-query", "tls://8.8.8.8", "9.9.9.9"},
+		Cache:       true,
+		CachePolicy: resolver.DefaultCachePolicy(50000),
+		TTL:         60,
 	}
 }
 
@@ -155,6 +158,10 @@ func LoadSSL(db *store.DB) SSL {
 func LoadDNS(db *store.DB) DNS {
 	v := DefaultDNS()
 	db.GetJSON(KeyDNS, &v)
+	v.CachePolicy = v.CachePolicy.Normalize()
+	if !v.Cache {
+		v.CachePolicy.Mode = resolver.ModeOff
+	}
 	return v
 }
 

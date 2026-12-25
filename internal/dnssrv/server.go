@@ -84,7 +84,7 @@ func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs 
 		inflight: make(chan struct{}, 4096), mapSem: make(chan struct{}, 16),
 		mapRate: rateGate{rate: 200, burst: 1000}}
 	s.policy.Store(NewPolicy())
-	r, _ := resolver.New(nil, 20000)
+	r, _ := resolver.NewWithPolicy(nil, resolver.DefaultCachePolicy(50000), "panel-upstreams")
 	s.resolver.Store(r)
 	return s
 }
@@ -382,16 +382,26 @@ func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 		}
 	}
 
-	m, cached, err := s.resolver.Load().Exchange(ctx, r)
+	res, err := s.resolver.Load().ExchangeScoped(ctx, r, resolver.ExchangeOptions{
+		Partition:      resolver.PartDirect,
+		NetworkProfile: "default",
+		EgressPath:     "panel-upstreams",
+	})
 	if err != nil {
-		m = new(dns.Msg)
+		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)
 		entry.Rcode = dns.RcodeServerFailure
-		entry.Answer = "upstream failed"
+		if res.State == resolver.StateErrHit {
+			entry.Cache = true
+			entry.Answer = "upstream failed (cached)"
+		} else {
+			entry.Answer = "upstream failed"
+		}
 		return m
 	}
+	m := res.Msg
 	m.RecursionAvailable = true
-	entry.Cache = cached
+	entry.Cache = res.State == resolver.StateHit || res.State == resolver.StateNegHit || res.State == resolver.StateStaleHit
 	entry.Rcode = m.Rcode
 	entry.Answer = firstAnswer(m)
 	return m

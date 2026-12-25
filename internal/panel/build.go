@@ -118,11 +118,16 @@ func (p *Panel) Rebuild() {
 		ccs = append(ccs, engine.ClientConf{ID: c.ID, IPs: c.IPs, All: c.AllGroups, Groups: c.Groups, Blocked: cr.Blocked})
 	}
 	p.DNS.SetPolicy(pol)
-	cache := 0
-	if s.dns.Cache {
-		cache = 50000
+	cp := s.dns.CachePolicy.Normalize()
+	if !s.dns.Cache {
+		cp.Mode = resolver.ModeOff
 	}
-	if r, err := resolver.New(s.dns.Upstreams, cache); err == nil {
+	// Preserve healthy cache entries and upstream state across unrelated panel rebuilds.
+	if cur := p.DNS.Resolver(); cur != nil {
+		if err := cur.Reconfigure(s.dns.Upstreams, cp, "panel-upstreams"); err != nil {
+			p.Log.Error("bad upstream", "comp", "dns", "err", err)
+		}
+	} else if r, err := resolver.NewWithPolicy(s.dns.Upstreams, cp, "panel-upstreams"); err == nil {
 		p.DNS.SetResolver(r)
 	} else {
 		p.Log.Error("bad upstream", "comp", "dns", "err", err)

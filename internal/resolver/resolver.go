@@ -1,6 +1,6 @@
 // Package resolver sends DNS queries to upstream servers (plain, TLS or HTTPS) with failover
-// and an answer cache. The DNS server uses it for names outside DNS groups, and the proxies use
-// it to find the real address of a destination.
+// and a partitioned Safe Cache Core (RFC 2308 negative caching, RFC 9520 error caching,
+// singleflight coalescing, and controlled rollback).
 package resolver
 
 import (
@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -37,6 +38,13 @@ type Upstream struct {
 // upstream gets one more chance at its place in the order, so a recovered server is used again.
 func (u *Upstream) down() bool {
 	return u.fails.Load() >= 3 && time.Since(time.Unix(0, u.last.Load())) < 30*time.Second
+}
+
+func (u *Upstream) markFail() {
+	u.last.Store(time.Now().UnixNano())
+	if u.fails.Add(1) > 50 {
+		u.fails.Store(3)
+	}
 }
 
 // ParseUpstream accepts 9.9.9.9, 9.9.9.9:53, udp://, tcp://, tls://host[:853], https://host/path.
@@ -76,34 +84,90 @@ func withPort(h, port string) string {
 	return h + ":" + port
 }
 
-// Resolver queries upstreams in order, moving past ones that fail.
-type Resolver struct {
-	ups    []*Upstream
-	cache  *Cache
-	http   *http.Client
-	dialer *net.Dialer
+func hashUpstreams(ups []*Upstream) uint64 {
+	h := fnv.New64a()
+	for _, u := range ups {
+		h.Write([]byte(u.Raw))
+		h.Write([]byte{'\n'})
+	}
+	return h.Sum64()
 }
 
-// New builds a resolver. cacheSize 0 disables the cache.
+// ExchangeOptions scopes a single resolution request across partition, network profile,
+// egress path, policy generation, and optional stricter TTL ceiling.
+type ExchangeOptions struct {
+	Partition      Partition // default PartDirect
+	NetworkProfile string    // default "default"
+	EgressPath     string    // defaults to resolver's configured egressPath
+	PolicyEpoch    uint64    // caller-controlled epoch
+	MaxTTLOverride uint32    // optional stricter ceiling only (never inflates upstream TTL)
+	DisallowStale  bool      // forbid stale serving (always enforced for direct_cdn/negative/error)
+	BypassCache    bool      // skip cache reads (still uses configured upstreams)
+}
+
+// ExchangeResult carries the DNS reply along with cache classification and upstream metadata.
+type ExchangeResult struct {
+	Msg         *dns.Msg
+	State       CacheState
+	Coalesced   bool
+	Upstream    string
+	UpstreamTTL uint32
+}
+
+type resolverState struct {
+	ups        []*Upstream
+	upHash     uint64
+	policy     CachePolicy
+	egressPath string
+}
+
+type flightResult struct {
+	msg         *dns.Msg
+	state       CacheState
+	upstream    string
+	upstreamTTL uint32
+}
+
+// Resolver queries upstreams in order with failover, singleflight coalescing, and SafeCache.
+type Resolver struct {
+	state       atomic.Pointer[resolverState]
+	safe        *SafeCache
+	legacy      *Cache
+	flights     flightGroup[flightResult]
+	http        *http.Client
+	dialer      *net.Dialer
+	exchangeFn  func(context.Context, *Upstream, *dns.Msg) (*dns.Msg, error) // test hook
+}
+
+// New builds a resolver with Safe Cache Core enabled by default (cacheSize 0 disables cache).
 func New(upstreams []string, cacheSize int) (*Resolver, error) {
-	r := &Resolver{dialer: &net.Dialer{Timeout: 3 * time.Second}}
-	for _, s := range upstreams {
-		if strings.TrimSpace(s) == "" {
-			continue
-		}
-		u, err := ParseUpstream(s)
-		if err != nil {
-			return nil, err
-		}
-		r.ups = append(r.ups, u)
+	p := DefaultCachePolicy(cacheSize)
+	if cacheSize <= 0 {
+		p.Mode = ModeOff
+		p.MaxEntries = 0
 	}
-	if len(r.ups) == 0 {
-		u, _ := ParseUpstream("1.1.1.1")
-		r.ups = append(r.ups, u)
+	return NewWithPolicy(upstreams, p, "default")
+}
+
+// NewWithPolicy builds a resolver with an explicit CachePolicy and egress path identifier.
+func NewWithPolicy(upstreams []string, policy CachePolicy, egressPath string) (*Resolver, error) {
+	policy = policy.Normalize()
+	if egressPath == "" {
+		egressPath = "default"
 	}
-	if cacheSize > 0 {
-		r.cache = NewCache(cacheSize)
+	ups, err := parseUpstreams(upstreams, nil)
+	if err != nil {
+		return nil, err
 	}
+	r := &Resolver{
+		dialer: &net.Dialer{Timeout: 3 * time.Second},
+		safe:   NewSafeCache(policy),
+	}
+	legacyCap := policy.MaxEntries
+	if legacyCap <= 0 {
+		legacyCap = 50000
+	}
+	r.legacy = NewCache(legacyCap)
 	r.http = &http.Client{
 		Timeout: 4 * time.Second,
 		Transport: &http.Transport{
@@ -114,78 +178,376 @@ func New(upstreams []string, cacheSize int) (*Resolver, error) {
 			DialContext:         r.dialer.DialContext,
 		},
 	}
+	r.state.Store(&resolverState{
+		ups:        ups,
+		upHash:     hashUpstreams(ups),
+		policy:     policy,
+		egressPath: egressPath,
+	})
 	return r, nil
+}
+
+func parseUpstreams(raws []string, prev []*Upstream) ([]*Upstream, error) {
+	existing := make(map[string]*Upstream, len(prev))
+	for _, u := range prev {
+		existing[u.Raw] = u
+	}
+	var ups []*Upstream
+	for _, s := range raws {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if old, ok := existing[s]; ok {
+			ups = append(ups, old) // preserve healthy/down state for unchanged upstreams
+			continue
+		}
+		u, err := ParseUpstream(s)
+		if err != nil {
+			return nil, err
+		}
+		ups = append(ups, u)
+	}
+	if len(ups) == 0 {
+		if old, ok := existing["1.1.1.1"]; ok {
+			ups = append(ups, old)
+		} else {
+			u, _ := ParseUpstream("1.1.1.1")
+			ups = append(ups, u)
+		}
+	}
+	return ups, nil
+}
+
+// Reconfigure updates upstreams, CachePolicy and egressPath live while preserving healthy
+// cached entries and upstream health counters across unrelated panel rebuilds.
+func (r *Resolver) Reconfigure(upstreams []string, policy CachePolicy, egressPath string) error {
+	policy = policy.Normalize()
+	cur := r.state.Load()
+	if egressPath == "" && cur != nil {
+		egressPath = cur.egressPath
+	}
+	if egressPath == "" {
+		egressPath = "default"
+	}
+	var prevUps []*Upstream
+	if cur != nil {
+		prevUps = cur.ups
+	}
+	ups, err := parseUpstreams(upstreams, prevUps)
+	if err != nil {
+		return err
+	}
+	if r.safe != nil {
+		r.safe.UpdatePolicy(policy)
+	}
+	r.state.Store(&resolverState{
+		ups:        ups,
+		upHash:     hashUpstreams(ups),
+		policy:     policy,
+		egressPath: egressPath,
+	})
+	return nil
 }
 
 // Upstreams returns the configured upstreams.
 func (r *Resolver) Upstreams() []string {
-	out := make([]string, len(r.ups))
-	for i, u := range r.ups {
+	st := r.state.Load()
+	out := make([]string, len(st.ups))
+	for i, u := range st.ups {
 		out[i] = u.Raw
 	}
 	return out
 }
 
-// CacheLen is the number of cached answers.
+// SafeCache exposes the partitioned cache for Direct CDN / admin flush / telemetry.
+func (r *Resolver) SafeCache() *SafeCache { return r.safe }
+
+// CacheLen is the number of cached answers in the active cache mode.
 func (r *Resolver) CacheLen() int {
-	if r.cache == nil {
+	st := r.state.Load()
+	switch st.policy.Mode {
+	case ModeOff:
 		return 0
+	case ModeLegacy:
+		if r.legacy == nil {
+			return 0
+		}
+		return r.legacy.Len()
+	default:
+		if r.safe == nil {
+			return 0
+		}
+		return r.safe.Len()
 	}
-	return r.cache.Len()
 }
 
-// Exchange answers q from the cache or the upstreams. cached reports a cache hit.
-func (r *Resolver) Exchange(ctx context.Context, q *dns.Msg) (resp *dns.Msg, cached bool, err error) {
-	if len(q.Question) != 1 {
-		return nil, false, errors.New("one question expected")
+// Stats returns privacy-safe cache counters.
+func (r *Resolver) Stats() CacheStats {
+	st := r.state.Load()
+	if r.safe == nil {
+		return CacheStats{Mode: st.policy.Mode}
 	}
-	key := cacheKey(q)
-	if r.cache != nil {
-		if m := r.cache.Get(key); m != nil {
-			m.Id = q.Id
-			return m, true, nil
+	cs := r.safe.Stats()
+	cs.Mode = st.policy.Mode
+	if st.policy.Mode == ModeLegacy && r.legacy != nil {
+		cs.Total = r.legacy.Len()
+	}
+	return cs
+}
+
+// FlushCache clears either a single partition ("direct", "direct_cdn", "engine", "negative",
+// "error") or all partitions when partition is "" or "all".
+func (r *Resolver) FlushCache(partition string) error {
+	p := strings.ToLower(strings.TrimSpace(partition))
+	if p == "" || p == "all" {
+		if r.safe != nil {
+			r.safe.FlushAll()
+		}
+		if r.legacy != nil {
+			r.legacy.Flush()
+		}
+		return nil
+	}
+	for _, known := range allPartitions {
+		if string(known) == p {
+			if r.safe != nil {
+				r.safe.FlushPartition(known)
+			}
+			return nil
 		}
 	}
+	return fmt.Errorf("unknown cache partition %q", partition)
+}
+
+// Exchange answers q using default PartDirect options. cached reports a cache hit.
+func (r *Resolver) Exchange(ctx context.Context, q *dns.Msg) (resp *dns.Msg, cached bool, err error) {
+	res, err := r.ExchangeScoped(ctx, q, ExchangeOptions{Partition: PartDirect})
+	if err != nil {
+		return nil, res.State == StateErrHit, err
+	}
+	isHit := res.State == StateHit || res.State == StateNegHit || res.State == StateStaleHit
+	return res.Msg, isHit, nil
+}
+
+// ExchangeScoped answers q using the partitioned Safe Cache Core (or legacy/off fallback mode).
+func (r *Resolver) ExchangeScoped(ctx context.Context, q *dns.Msg, opts ExchangeOptions) (ExchangeResult, error) {
+	if q == nil || len(q.Question) != 1 {
+		return ExchangeResult{State: StateBypass}, errors.New("one question expected")
+	}
+	st := r.state.Load()
+	if opts.Partition == "" {
+		opts.Partition = PartDirect
+	}
+	if opts.NetworkProfile == "" {
+		opts.NetworkProfile = "default"
+	}
+	if opts.EgressPath == "" {
+		opts.EgressPath = st.egressPath
+	}
+
+	// Controlled rollback modes: "off" and "legacy".
+	if opts.BypassCache || st.policy.Mode == ModeOff {
+		m, up, err := r.queryUpstreams(ctx, st, q)
+		if err != nil {
+			return ExchangeResult{State: StateBypass}, err
+		}
+		m.Id = q.Id
+		ttl, _ := PositiveTTL(m, 0)
+		return ExchangeResult{Msg: m, State: StateBypass, Upstream: up, UpstreamTTL: ttl}, nil
+	}
+	if st.policy.Mode == ModeLegacy {
+		return r.exchangeLegacy(ctx, st, q)
+	}
+
+	qq := q.Question[0]
+	do := false
+	if o := q.IsEdns0(); o != nil {
+		do = o.Do()
+	}
+	// Privacy rule: ECS is OFF by default; if the incoming query already carries an ECS
+	// option, include its normalized prefix in the cache key so subnet responses never leak.
+	ecsScope := extractECSScope(q)
+
+	ck := CacheKey{
+		Partition:        opts.Partition,
+		NetworkProfile:   opts.NetworkProfile,
+		EgressPath:       opts.EgressPath,
+		UpstreamSetHash:  st.upHash,
+		PolicyEpoch:      opts.PolicyEpoch,
+		ECSScope:         ecsScope,
+		QName:            qq.Name,
+		QType:            qq.Qtype,
+		QClass:           qq.Qclass,
+		DNSSECDO:         do,
+		CheckingDisabled: q.CheckingDisabled,
+	}
+
+	// 1. Positive cache lookup in target partition.
+	if m, state, upTTL := r.safe.GetPositive(ck, opts.DisallowStale); state == StateHit && m != nil {
+		m.Id = q.Id
+		r.safe.recordRcode(m.Rcode)
+		return ExchangeResult{Msg: m, State: StateHit, UpstreamTTL: upTTL}, nil
+	}
+	// 2. Negative cache lookup (RFC 2308) in dedicated PartNegative.
+	if m, ok := r.safe.GetNegative(ck); ok && m != nil {
+		m.Id = q.Id
+		r.safe.recordRcode(m.Rcode)
+		return ExchangeResult{Msg: m, State: StateNegHit}, nil
+	}
+	// 3. Short-lived failure cache lookup (RFC 9520) in dedicated PartError.
+	if errMsg, rc, ok := r.safe.GetError(ck); ok {
+		r.safe.recordRcode(rc)
+		return ExchangeResult{State: StateErrHit}, errors.New(errMsg)
+	}
+
+	// 4. Singleflight upstream resolution (prevents cache stampede).
+	flightKey := ck.String()
+	val, coalesced, err := r.flights.Do(ctx, flightKey, func(fctx context.Context) (flightResult, error) {
+		start := time.Now()
+		m, up, qerr := r.queryUpstreams(fctx, st, q)
+		r.safe.recordLookupMS(time.Since(start).Milliseconds())
+		if qerr != nil {
+			// Controlled fallback: optional Serve-Stale (OFF by default, ALWAYS forbidden for CDN/sensitive).
+			if staleMsg, ok := r.safe.GetStale(ck, opts.DisallowStale); ok {
+				return flightResult{msg: staleMsg, state: StateStaleHit}, nil
+			}
+			// Record short-lived error cache (RFC 9520) ONLY after all permitted upstreams failed.
+			r.safe.PutError(ck, qerr.Error(), dns.RcodeServerFailure)
+			r.safe.recordRcode(dns.RcodeServerFailure)
+			return flightResult{state: StateMiss}, qerr
+		}
+		r.safe.recordRcode(m.Rcode)
+		// Store in appropriate isolated partition without inflating real TTL or mutating DNSSEC.
+		var storedTTL uint32
+		if responseMatchesQuestion(q, m) && !m.Truncated {
+			switch {
+			case m.Rcode == dns.RcodeSuccess && len(m.Answer) > 0:
+				storedTTL, _ = r.safe.PutPositive(ck, m, opts.MaxTTLOverride, opts.DisallowStale)
+			case m.Rcode == dns.RcodeNameError || (m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0):
+				storedTTL, _ = r.safe.PutNegative(ck, m)
+			}
+		}
+		return flightResult{msg: m, state: StateMiss, upstream: up, upstreamTTL: storedTTL}, nil
+	})
+	if coalesced {
+		r.safe.coalesced.Add(1)
+	}
+	if err != nil {
+		return ExchangeResult{State: val.state, Coalesced: coalesced}, err
+	}
+	out := val.msg.Copy()
+	out.Id = q.Id
+	return ExchangeResult{
+		Msg:         out,
+		State:       val.state,
+		Coalesced:   coalesced,
+		Upstream:    val.upstream,
+		UpstreamTTL: val.upstreamTTL,
+	}, nil
+}
+
+func (r *Resolver) exchangeLegacy(ctx context.Context, st *resolverState, q *dns.Msg) (ExchangeResult, error) {
+	key := cacheKey(q)
+	if r.legacy != nil {
+		if m := r.legacy.Get(key); m != nil {
+			m.Id = q.Id
+			return ExchangeResult{Msg: m, State: StateHit}, nil
+		}
+	}
+	m, up, err := r.queryUpstreams(ctx, st, q)
+	if err != nil {
+		return ExchangeResult{State: StateMiss}, err
+	}
+	m.Id = q.Id
+	if r.legacy != nil && (m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError) && !m.Truncated {
+		r.legacy.Put(key, m)
+	}
+	ttl, _ := PositiveTTL(m, 0)
+	return ExchangeResult{Msg: m, State: StateMiss, Upstream: up, UpstreamTTL: ttl}, nil
+}
+
+// isRetryableRcode reports server-side transient failure RCODEs that justify trying the next
+// permitted upstream. Valid NXDOMAIN is NEVER treated as retryable.
+func isRetryableRcode(rc int) bool {
+	return rc == dns.RcodeServerFailure || rc == dns.RcodeRefused || rc == dns.RcodeFormatError
+}
+
+// queryUpstreams tries healthy upstreams in configured order, failing over on transport errors
+// or transient SERVFAIL/REFUSED responses while preserving valid NXDOMAIN/NOERROR answers.
+func (r *Resolver) queryUpstreams(ctx context.Context, st *resolverState, q *dns.Msg) (*dns.Msg, string, error) {
 	out := q.Copy()
 	out.Id = dns.Id()
 	out.RecursionDesired = true
 	if out.IsEdns0() == nil {
 		out.SetEdns0(1232, false)
 	}
-	var last error
-	// healthy upstreams first, in the configured order
-	order := make([]*Upstream, 0, len(r.ups))
-	for _, u := range r.ups {
+	// Privacy guarantee: when ECSEnabled is false (default), strip any accidentally attached
+	// ECS option before forwarding to external upstreams so client subnet data is not leaked.
+	if !st.policy.ECSEnabled {
+		stripECS(out)
+	}
+
+	order := make([]*Upstream, 0, len(st.ups))
+	for _, u := range st.ups {
 		if !u.down() {
 			order = append(order, u)
 		}
 	}
-	for _, u := range r.ups {
+	for _, u := range st.ups {
 		if u.down() {
 			order = append(order, u)
 		}
 	}
+
+	var lastErr error
+	var lastTransient *dns.Msg
+	var lastTransientUp string
 	for _, u := range order {
-		m, err := r.one(ctx, u, out)
+		m, err := r.callOne(ctx, u, out)
 		if err != nil {
-			last = err
-			u.last.Store(time.Now().UnixNano())
-			if u.fails.Add(1) > 50 {
-				u.fails.Store(3)
-			}
+			lastErr = err
+			u.markFail()
+			continue
+		}
+		if isRetryableRcode(m.Rcode) {
+			lastTransient = m
+			lastTransientUp = u.Raw
+			lastErr = fmt.Errorf("%s: %s", u.Raw, dns.RcodeToString[m.Rcode])
+			u.markFail()
 			continue
 		}
 		u.fails.Store(0)
-		m.Id = q.Id
-		if r.cache != nil && (m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError) && !m.Truncated {
-			r.cache.Put(key, m)
+		return m, u.Raw, nil
+	}
+	if lastErr == nil && lastTransient != nil {
+		lastErr = fmt.Errorf("%s: %s", lastTransientUp, dns.RcodeToString[lastTransient.Rcode])
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no upstream")
+	}
+	return nil, "", lastErr
+}
+
+func stripECS(m *dns.Msg) {
+	o := m.IsEdns0()
+	if o == nil || len(o.Option) == 0 {
+		return
+	}
+	kept := o.Option[:0]
+	for _, opt := range o.Option {
+		if _, isECS := opt.(*dns.EDNS0_SUBNET); !isECS {
+			kept = append(kept, opt)
 		}
-		return m, false, nil
 	}
-	if last == nil {
-		last = errors.New("no upstream")
+	o.Option = kept
+}
+
+func (r *Resolver) callOne(ctx context.Context, u *Upstream, q *dns.Msg) (*dns.Msg, error) {
+	if r.exchangeFn != nil {
+		return r.exchangeFn(ctx, u, q)
 	}
-	return nil, false, last
+	return r.one(ctx, u, q)
 }
 
 func (r *Resolver) one(ctx context.Context, u *Upstream, q *dns.Msg) (*dns.Msg, error) {
@@ -237,18 +599,24 @@ func (r *Resolver) one(ctx context.Context, u *Upstream, q *dns.Msg) (*dns.Msg, 
 	}
 }
 
-// LookupIP returns the addresses of a name (A for v4, AAAA for v6).
+// LookupIP returns the addresses of a name (A for v4, AAAA for v6) using default options.
 func (r *Resolver) LookupIP(ctx context.Context, name string, v6 bool) ([]netip.Addr, error) {
+	return r.LookupIPScoped(ctx, name, v6, ExchangeOptions{Partition: PartEngine, DisallowStale: true})
+}
+
+// LookupIPScoped returns the addresses of a name using explicit partition/scoping options.
+func (r *Resolver) LookupIPScoped(ctx context.Context, name string, v6 bool, opts ExchangeOptions) ([]netip.Addr, error) {
 	t := dns.TypeA
 	if v6 {
 		t = dns.TypeAAAA
 	}
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(name), t)
-	m, _, err := r.Exchange(ctx, q)
+	res, err := r.ExchangeScoped(ctx, q, opts)
 	if err != nil {
 		return nil, err
 	}
+	m := res.Msg
 	if m.Rcode != dns.RcodeSuccess {
 		return nil, fmt.Errorf("%s: %s", name, dns.RcodeToString[m.Rcode])
 	}
@@ -271,7 +639,7 @@ func (r *Resolver) LookupIP(ctx context.Context, name string, v6 bool) ([]netip.
 	return out, nil
 }
 
-// ---- cache ----
+// ---- legacy cache (retained solely for instant rollback when mode="legacy") ----
 
 type entry struct {
 	msg    *dns.Msg
@@ -279,7 +647,7 @@ type entry struct {
 	expire time.Time
 }
 
-// Cache is a size-capped answer cache with TTL countdown.
+// Cache is the legacy size-capped answer cache kept for instant rollback compatibility.
 type Cache struct {
 	mu   sync.Mutex
 	max  int
@@ -333,7 +701,6 @@ func (c *Cache) Put(key string, m *dns.Msg) {
 	now := time.Now()
 	c.mu.Lock()
 	if len(c.m) >= c.max {
-		// drop about a tenth, expired first, then random entries
 		n := 0
 		for k, e := range c.m {
 			if e.expire.Before(now) || rand.IntN(10) == 0 {

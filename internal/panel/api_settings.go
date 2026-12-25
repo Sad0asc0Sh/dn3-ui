@@ -240,6 +240,20 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		v.Upstreams = ups
+		if v.CachePolicy.Mode != "" {
+			switch strings.ToLower(strings.TrimSpace(v.CachePolicy.Mode)) {
+			case resolver.ModeSafe, resolver.ModeLegacy, resolver.ModeOff:
+			default:
+				fail("cache_policy.mode must be safe, legacy or off")
+				return
+			}
+		}
+		v.CachePolicy = v.CachePolicy.Normalize()
+		if !v.Cache {
+			v.CachePolicy.Mode = resolver.ModeOff
+		} else if v.CachePolicy.Mode == resolver.ModeOff {
+			v.Cache = false
+		}
 		if v.TTL < 1 || v.TTL > 86400 {
 			v.TTL = 60
 		}
@@ -348,7 +362,37 @@ func (w *webServer) dnsStatus(rw http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, x)
 	}
-	writeJSON(rw, map[string]any{"running": running, "since": since.Unix(), "stopped": cfg.Stopped, "listeners": out, "queries": w.p.DNS.Total(), "cache": w.p.DNS.Resolver().CacheLen()})
+	writeJSON(rw, map[string]any{
+		"running":     running,
+		"since":       since.Unix(),
+		"stopped":     cfg.Stopped,
+		"listeners":   out,
+		"queries":     w.p.DNS.Total(),
+		"cache":       w.p.DNS.Resolver().CacheLen(),
+		"cache_stats": w.p.DNS.Resolver().Stats(),
+	})
+}
+
+func (w *webServer) dnsCacheFlush(rw http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Partition string `json:"partition"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in)
+	}
+	part := strings.ToLower(strings.TrimSpace(in.Partition))
+	if part == "" {
+		part = "all"
+	}
+	if err := w.p.DNS.Resolver().FlushCache(part); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	if (part == "all" || part == string(resolver.PartEngine)) && w.p.Engine != nil {
+		w.p.Engine.FlushCache()
+	}
+	w.audit(r, "change", "DNS cache flushed", "partition: "+part, "ok")
+	writeJSON(rw, map[string]any{"ok": true, "partition": part, "cache_stats": w.p.DNS.Resolver().Stats()})
 }
 
 func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
