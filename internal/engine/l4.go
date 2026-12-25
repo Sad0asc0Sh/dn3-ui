@@ -41,15 +41,32 @@ type nftL4 struct {
 	fwdWarn bool // warned that IP forwarding is off
 	mu      sync.Mutex
 	active  bool
-	groups  map[int64]bool
+	groups  map[int64]string // gid -> isolation mode ("strict" or "legacy")
 	maps    map[int64]map[netip.Addr]mapping
-	last    map[string][2]int64 // counters at the previous read: "up"/"down" and per client
+	alloc   *L4Allocator
+	nftFn   func(string) error // test hook; defaults to nft()
+	last    map[string][2]int64
 	lastAcc map[string]int64
 	usageAc map[string]int64
 }
 
 func newL4(log *slog.Logger) *nftL4 {
-	return &nftL4{log: log, groups: map[int64]bool{}, maps: map[int64]map[netip.Addr]mapping{}, last: map[string][2]int64{}, lastAcc: map[string]int64{}, usageAc: map[string]int64{}}
+	return &nftL4{
+		log:     log,
+		groups:  map[int64]string{},
+		maps:    map[int64]map[netip.Addr]mapping{},
+		alloc:   newL4Allocator(),
+		last:    map[string][2]int64{},
+		lastAcc: map[string]int64{},
+		usageAc: map[string]int64{},
+	}
+}
+
+func (l *nftL4) execNFT(script string) error {
+	if l.nftFn != nil {
+		return l.nftFn(script)
+	}
+	return nft(script)
 }
 
 func nft(script string) error {
@@ -67,9 +84,41 @@ func nft(script string) error {
 	return nil
 }
 
+// groupPools returns the unique valid IPv4 pool addresses configured for an L4 group.
+func groupPools(g GroupConf) []netip.Addr {
+	seen := map[netip.Addr]bool{}
+	var out []netip.Addr
+	add := func(s string) {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Is4() {
+			a = a.Unmap()
+			if !seen[a] {
+				seen[a] = true
+				out = append(out, a)
+			}
+		}
+	}
+	for _, s := range g.Pools {
+		add(s)
+	}
+	if g.Pool != "" {
+		add(g.Pool)
+	}
+	return out
+}
+
+func groupIsolationMode(g GroupConf) string {
+	if strings.EqualFold(strings.TrimSpace(g.IsolationMode), L4ModeStrict) {
+		return L4ModeStrict
+	}
+	return L4ModeLegacy
+}
+
 // ruleset builds the nftables script for the Layer 4 groups of cfg.
-func ruleset(cfg Config) (string, map[int64]bool) {
-	groups := map[int64]bool{}
+// Isolated ("strict") groups use atomic 2D concatenation maps: (client_ip . pool_ip) -> real_ip,
+// guarded by companion key set @g<ID>_k so ct mark is ONLY set on matching leases.
+// Legacy groups keep the backward-compatible 1D map @g<ID> (client_ip -> real_ip).
+func ruleset(cfg Config) (string, map[int64]string) {
+	groups := map[int64]string{}
 	var b strings.Builder
 	fmt.Fprintf(&b, "table ip %s\ndelete table ip %s\ntable ip %s {\n", nftTable, nftTable, nftTable)
 	b.WriteString("\tcounter up {}\n\tcounter down {}\n")
@@ -78,16 +127,16 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 	var rules []string
 	ids := make([]int, 0)
 	for _, g := range cfg.Groups {
-		if g.Layer != "L4" || g.Pool == "" || len(g.Ports) == 0 {
+		if g.Layer != "L4" || len(g.Ports) == 0 {
 			continue
 		}
-		pool, err := netip.ParseAddr(g.Pool)
-		if err != nil || !pool.Is4() {
+		pools := groupPools(g)
+		if len(pools) == 0 {
 			continue
 		}
-		groups[g.ID] = true
+		mode := groupIsolationMode(g)
+		groups[g.ID] = mode
 		ids = append(ids, int(g.ID))
-		fmt.Fprintf(&b, "\tmap g%d { type ipv4_addr : ipv4_addr; size 262144; flags timeout; timeout %dm; }\n", g.ID, int(mapTTL.Minutes()))
 		byProto := map[string][]string{}
 		for _, p := range g.Ports {
 			r := fmt.Sprint(p.From)
@@ -100,12 +149,34 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 				}
 			}
 		}
+		if mode == L4ModeStrict {
+			fmt.Fprintf(&b, "\tset g%d_k { type ipv4_addr . ipv4_addr; size 262144; flags timeout; timeout %dm; }\n", g.ID, int(mapTTL.Minutes()))
+			fmt.Fprintf(&b, "\tmap g%d_m { type ipv4_addr . ipv4_addr : ipv4_addr; size 262144; flags timeout; timeout %dm; }\n", g.ID, int(mapTTL.Minutes()))
+			pStrs := make([]string, len(pools))
+			for i, p := range pools {
+				pStrs[i] = p.String()
+			}
+			daddrExpr := pStrs[0]
+			if len(pStrs) > 1 {
+				daddrExpr = "{ " + strings.Join(pStrs, ", ") + " }"
+			}
+			for _, proto := range []string{"tcp", "udp"} {
+				if len(byProto[proto]) == 0 {
+					continue
+				}
+				rules = append(rules, fmt.Sprintf("\t\tip daddr %s %s dport { %s } ip saddr . ip daddr @g%d_k ct mark set 0x%08x dnat ip to ip saddr . ip daddr map @g%d_m",
+					daddrExpr, proto, strings.Join(byProto[proto], ", "), g.ID, markBase|(g.ID&0xffff), g.ID))
+			}
+			continue
+		}
+		// Legacy 1D map (backward-compatible rollback mode).
+		fmt.Fprintf(&b, "\tmap g%d { type ipv4_addr : ipv4_addr; size 262144; flags timeout; timeout %dm; }\n", g.ID, int(mapTTL.Minutes()))
 		for _, proto := range []string{"tcp", "udp"} {
 			if len(byProto[proto]) == 0 {
 				continue
 			}
 			rules = append(rules, fmt.Sprintf("\t\tip daddr %s %s dport { %s } ct mark set 0x%08x dnat ip to ip saddr map @g%d",
-				pool, proto, strings.Join(byProto[proto], ", "), markBase|(g.ID&0xffff), g.ID))
+				pools[0], proto, strings.Join(byProto[proto], ", "), markBase|(g.ID&0xffff), g.ID))
 		}
 	}
 	sort.Ints(ids)
@@ -145,14 +216,16 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 	script, groups := ruleset(cfg)
 	if !cfg.L4 || len(groups) == 0 {
 		if l.active {
-			nft(fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable))
+			_ = l.execNFT(fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable))
 			l.active = false
 		}
-		l.groups = map[int64]bool{}
+		l.groups = map[int64]string{}
 		return nil
 	}
-	if _, err := exec.LookPath("nft"); err != nil {
-		return fmt.Errorf("the nft command is missing (apt install nftables)")
+	if l.nftFn == nil {
+		if _, err := exec.LookPath("nft"); err != nil {
+			return fmt.Errorf("the nft command is missing (apt install nftables)")
+		}
 	}
 	// a container cannot change this (its /proc/sys is read-only): the host must have it on
 	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644)
@@ -168,8 +241,14 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 	// keep the live mappings of groups that still exist
 	var keep strings.Builder
 	now := time.Now()
+	strictGroups := map[int64]bool{}
+	for gid, mode := range groups {
+		if mode == L4ModeStrict {
+			strictGroups[gid] = true
+		}
+	}
 	for gid, m := range l.maps {
-		if !groups[gid] {
+		if groups[gid] != L4ModeLegacy {
 			delete(l.maps, gid)
 			continue
 		}
@@ -182,7 +261,16 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 			fmt.Fprintf(&keep, "add element ip %s g%d { %s timeout %ds : %s }\n", nftTable, gid, c, int(left.Seconds()), mp.real)
 		}
 	}
-	if err := nft(script + keep.String()); err != nil {
+	for _, le := range l.alloc.ActiveEntries(strictGroups, allowed) {
+		left := le.expiresAt.Sub(now)
+		if left <= time.Second {
+			continue
+		}
+		sec := int(left.Seconds())
+		fmt.Fprintf(&keep, "add element ip %s g%d_k { %s . %s timeout %ds }\n", nftTable, le.groupID, le.client, le.pool, sec)
+		fmt.Fprintf(&keep, "add element ip %s g%d_m { %s . %s timeout %ds : %s }\n", nftTable, le.groupID, le.client, le.pool, sec, le.real)
+	}
+	if err := l.execNFT(script + keep.String()); err != nil {
 		return err
 	}
 	l.active = true
@@ -197,22 +285,25 @@ func (l *nftL4) mapClient(gid int64, client, real netip.Addr) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.active || !l.groups[gid] {
+	if !l.active || l.groups[gid] == "" {
 		return fmt.Errorf("group %d has no Layer 4 rules on this server", gid)
 	}
 	cur, ok := l.maps[gid][client]
 	if ok && cur.real == real && time.Until(cur.expires) > mapTTL-2*time.Minute {
 		return nil
 	}
+	if ok && cur.real != real && time.Until(cur.expires) > 0 {
+		l.alloc.recordOverwrite()
+	}
 	add := fmt.Sprintf("add element ip %s g%d { %s timeout %ds : %s }\n", nftTable, gid, client, int(mapTTL.Seconds()), real)
 	del := fmt.Sprintf("delete element ip %s g%d { %s }\n", nftTable, gid, client)
 	var err error
 	if ok {
-		if err = nft(del + add); err != nil {
-			err = nft(add)
+		if err = l.execNFT(del + add); err != nil {
+			err = l.execNFT(add)
 		}
-	} else if err = nft(add); err != nil {
-		err = nft(del + add)
+	} else if err = l.execNFT(add); err != nil {
+		err = l.execNFT(del + add)
 	}
 	if err != nil {
 		return err
@@ -224,9 +315,50 @@ func (l *nftL4) mapClient(gid int64, client, real netip.Addr) error {
 	return nil
 }
 
+// mapIsolated installs an atomic 2D (client . pool) -> real entry for a strict L4 group.
+func (l *nftL4) mapIsolated(g *GroupConf, client netip.Addr, qname string, resolvedIPs []netip.Addr) (L4Lease, error) {
+	l.mu.Lock()
+	active := l.active && l.groups[g.ID] == L4ModeStrict
+	l.mu.Unlock()
+	if !active {
+		return L4Lease{}, fmt.Errorf("group %d does not have strict Layer 4 rules active on this server", g.ID)
+	}
+	pools := groupPools(*g)
+	lease, prevReal, changed, err := l.alloc.Allocate(g.ID, client, qname, resolvedIPs, pools, mapTTL, 30*time.Second, g.OverflowAction)
+	if err != nil {
+		return L4Lease{}, err
+	}
+	if lease.Overflow == L4OverflowDirect {
+		return lease, nil
+	}
+	if !changed && lease.Reused {
+		// Refresh nftables element timeout cleanly.
+		sec := int(mapTTL.Seconds())
+		add := fmt.Sprintf("add element ip %s g%d_k { %s . %s timeout %ds }\nadd element ip %s g%d_m { %s . %s timeout %ds : %s }\n",
+			nftTable, g.ID, client, lease.PoolIP, sec, nftTable, g.ID, client, lease.PoolIP, sec, lease.RealIP)
+		_ = l.execNFT(add)
+		return lease, nil
+	}
+	sec := int(mapTTL.Seconds())
+	del := fmt.Sprintf("delete element ip %s g%d_k { %s . %s }\ndelete element ip %s g%d_m { %s . %s }\n",
+		nftTable, g.ID, client, lease.PoolIP, nftTable, g.ID, client, lease.PoolIP)
+	add := fmt.Sprintf("add element ip %s g%d_k { %s . %s timeout %ds }\nadd element ip %s g%d_m { %s . %s timeout %ds : %s }\n",
+		nftTable, g.ID, client, lease.PoolIP, sec, nftTable, g.ID, client, lease.PoolIP, sec, lease.RealIP)
+	if prevReal.IsValid() {
+		if err = l.execNFT(del + add); err != nil {
+			err = l.execNFT(add)
+		}
+	} else if err = l.execNFT(add); err != nil {
+		err = l.execNFT(del + add)
+	}
+	if err != nil {
+		return L4Lease{}, err
+	}
+	return lease, nil
+}
+
 func (l *nftL4) mappings() int {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	n := 0
 	now := time.Now()
 	for _, m := range l.maps {
@@ -238,7 +370,8 @@ func (l *nftL4) mappings() int {
 			n++
 		}
 	}
-	return n
+	l.mu.Unlock()
+	return n + l.alloc.Count()
 }
 
 type nftJSON struct {
@@ -347,7 +480,7 @@ func (l *nftL4) close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.active {
-		nft(fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable))
+		_ = l.execNFT(fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable))
 		l.active = false
 	}
 }

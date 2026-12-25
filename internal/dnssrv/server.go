@@ -27,9 +27,19 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 )
 
+// L4Lease is the pool mapping returned by a node for one (client, group, name) lookup.
+type L4Lease struct {
+	PoolIP   netip.Addr
+	RealIP   netip.Addr
+	TTL      uint32
+	Reused   bool
+	Isolated bool
+	Overflow string
+}
+
 // Mapper installs a Layer 4 mapping (client -> real address of name) on a node.
 type Mapper interface {
-	MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) error
+	MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) (L4Lease, error)
 }
 
 // Country looks up a client's country.
@@ -51,8 +61,11 @@ type Server struct {
 	running bool
 	started time.Time
 	status  []ListenerStatus
-	recent  sync.Map // l4 mapping cache: mapKey -> mapSeen
-	stored  atomic.Int64
+	recent     sync.Map // l4 mapping cache: mapKey -> mapSeen
+	legacyLast sync.Map // legacy 1D mode tracker: legacyMapKey -> last mapped name
+	mapFlight  sync.Mutex
+	inMap      map[mapKey]*mapFlightCall
+	stored     atomic.Int64
 	total   atomic.Int64
 	l4fail  atomic.Int64
 
@@ -65,11 +78,26 @@ type Server struct {
 type mapKey struct {
 	group  int64
 	client netip.Addr
+	name   string
+}
+
+type legacyMapKey struct {
+	group  int64
+	client netip.Addr
 }
 
 type mapSeen struct {
-	name string
-	at   time.Time
+	pool     netip.Addr
+	real     netip.Addr
+	ttl      uint32
+	overflow string
+	at       time.Time
+}
+
+type mapFlightCall struct {
+	done  chan struct{}
+	lease L4Lease
+	err   error
 }
 
 // ListenerStatus reports one listener.
@@ -92,9 +120,52 @@ func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs 
 }
 
 // SetPolicy swaps the policy (groups, targets, clients) live.
+// Unlike a blanket wipe, it preserves recent L4 entries for L4 groups whose node/pool/isolation
+// settings did not change, avoiding unnecessary cold remaps on unrelated panel edits.
 func (s *Server) SetPolicy(p *Policy) {
-	s.policy.Store(p)
-	s.recent.Clear()
+	old := s.policy.Swap(p)
+	if old == nil || p == nil {
+		s.recent.Clear()
+		s.legacyLast.Clear()
+		return
+	}
+	changed := map[int64]bool{}
+	for gid, og := range old.Groups {
+		if og.Layer != logs.L4 {
+			continue
+		}
+		ng := p.Groups[gid]
+		if ng == nil || ng.Layer != logs.L4 || ng.NodeID != og.NodeID || ng.Pool != og.Pool || ng.L4Isolation != og.L4Isolation || !sameAddrs(og.PoolIPs, ng.PoolIPs) {
+			changed[gid] = true
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	s.recent.Range(func(k, _ any) bool {
+		if mk, ok := k.(mapKey); ok && changed[mk.group] {
+			s.recent.Delete(k)
+		}
+		return true
+	})
+	s.legacyLast.Range(func(k, _ any) bool {
+		if lk, ok := k.(legacyMapKey); ok && changed[lk.group] {
+			s.legacyLast.Delete(k)
+		}
+		return true
+	})
+}
+
+func sameAddrs(a, b []netip.Addr) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Policy returns the policy in use.
@@ -321,27 +392,59 @@ func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
 	w.WriteMsg(resp)
 }
 
-// mapL4 installs a Layer 4 mapping, with a limit on how many start each second and run at
-// once, so a flood of spoofed queries cannot queue up without end.
-func (s *Server) mapL4(ctx context.Context, g *GroupRule, client netip.Addr, name string) error {
-	if !s.mapRate.allow() {
-		return errors.New("too many new Layer 4 mappings, try again")
+// mapL4 installs a Layer 4 mapping, with singleflight coalescing per (group, client, name)
+// and a rate/concurrency limit so a flood of spoofed queries cannot queue up without end.
+func (s *Server) mapL4(ctx context.Context, g *GroupRule, client netip.Addr, name string) (L4Lease, error) {
+	fk := mapKey{group: g.ID, client: client, name: name}
+	s.mapFlight.Lock()
+	if s.inMap == nil {
+		s.inMap = map[mapKey]*mapFlightCall{}
 	}
+	if fc, ok := s.inMap[fk]; ok {
+		s.mapFlight.Unlock()
+		select {
+		case <-fc.done:
+			return fc.lease, fc.err
+		case <-ctx.Done():
+			return L4Lease{}, ctx.Err()
+		}
+	}
+	if !s.mapRate.allow() {
+		s.mapFlight.Unlock()
+		return L4Lease{}, errors.New("too many new Layer 4 mappings, try again")
+	}
+	fc := &mapFlightCall{done: make(chan struct{})}
+	s.inMap[fk] = fc
+	s.mapFlight.Unlock()
+
+	defer func() {
+		s.mapFlight.Lock()
+		delete(s.inMap, fk)
+		s.mapFlight.Unlock()
+		close(fc.done)
+	}()
+
 	mctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	select {
 	case s.mapSem <- struct{}{}:
 		defer func() { <-s.mapSem }()
 	case <-mctx.Done():
-		return mctx.Err()
+		fc.err = mctx.Err()
+		return L4Lease{}, fc.err
 	}
-	return s.mapper.MapL4(mctx, g.NodeID, g.ID, g.Pool, client, name)
+	fc.lease, fc.err = s.mapper.MapL4(mctx, g.NodeID, g.ID, g.Pool, client, name)
+	return fc.lease, fc.err
 }
 
 // remember stores a mapping in the cache and now and then drops old ones.
-func (s *Server) remember(key mapKey, name string) {
+func (s *Server) remember(key mapKey, lease L4Lease) {
 	now := time.Now()
-	s.recent.Store(key, mapSeen{name, now})
+	ttl := lease.TTL
+	if ttl == 0 {
+		ttl = 30
+	}
+	s.recent.Store(key, mapSeen{pool: lease.PoolIP, real: lease.RealIP, ttl: ttl, overflow: lease.Overflow, at: now})
 	if s.stored.Add(1)%4096 == 0 {
 		s.recent.Range(func(k, v any) bool {
 			if now.Sub(v.(mapSeen).at) > 2*time.Minute {
@@ -451,19 +554,59 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 			ip = g.Pool
 			hdr.Ttl = 30
 			if s.mapper != nil && client.Is4() {
-				// one mapping per client and group: a name of the group other than the last
-				// one looked up must re-point it
-				key, name := mapKey{g.ID, client}, strings.TrimSuffix(q.Name, ".")
-				if v, ok := s.recent.Load(key); !ok || v.(mapSeen).name != name || time.Since(v.(mapSeen).at) > 60*time.Second {
-					if err := s.mapL4(ctx, g, client, name); err != nil {
+				name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
+				key := mapKey{group: g.ID, client: client, name: name}
+				strict := strings.EqualFold(g.L4Isolation, "strict")
+				needMap := true
+				if v, ok := s.recent.Load(key); ok {
+					seen := v.(mapSeen)
+					maxAge := 60 * time.Second
+					if strict {
+						maxAge = time.Duration(seen.ttl) * time.Second
+						if maxAge <= 0 {
+							maxAge = 30 * time.Second
+						}
+					}
+					if time.Since(seen.at) < maxAge {
+						if strict {
+							needMap = false
+						} else if last, lok := s.legacyLast.Load(legacyMapKey{g.ID, client}); lok && last.(string) == name {
+							needMap = false
+						}
+					}
+					if !needMap && seen.pool.IsValid() {
+						ip = seen.pool
+						if seen.ttl > 0 {
+							hdr.Ttl = seen.ttl
+						}
+					}
+				}
+				if needMap {
+					lease, err := s.mapL4(ctx, g, client, name)
+					if err != nil {
 						s.l4fail.Add(1)
-						s.log.Warn("l4 mapping failed", "group", g.Name, "client", client, "name", q.Name, "err", err)
+						if s.log != nil {
+							s.log.Warn("l4 mapping failed", "group", g.Name, "client", client, "name", q.Name, "err", err)
+						}
 						m.Rcode = dns.RcodeServerFailure
 						e.Rcode = dns.RcodeServerFailure
-						e.Answer = "mapping failed"
+						if strings.Contains(err.Error(), "isolation conflict") {
+							e.Answer = "l4 isolation conflict"
+						} else {
+							e.Answer = "mapping failed"
+						}
 						return m, true
 					}
-					s.remember(key, name)
+					if lease.PoolIP.IsValid() {
+						ip = lease.PoolIP
+					}
+					if lease.TTL > 0 {
+						hdr.Ttl = lease.TTL
+					}
+					s.remember(key, lease)
+					if !strict {
+						s.legacyLast.Store(legacyMapKey{g.ID, client}, name)
+					}
 				}
 			}
 		} else {

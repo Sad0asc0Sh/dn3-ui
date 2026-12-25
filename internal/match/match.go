@@ -14,6 +14,7 @@
 package match
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -202,4 +203,71 @@ func (m *Matcher) Match(name string) int64 {
 		return 0
 	}
 	return m.ids[best]
+}
+
+// Overlap describes a read-only priority shadowing between two groups where a higher-priority
+// group matches a rule or geosite category also listed in a lower-priority group.
+// It never reorders or mutates user group priority.
+type Overlap struct {
+	Rule         string `json:"rule"`
+	HigherGroup  int64  `json:"higher_group_id"`
+	LowerGroup   int64  `json:"lower_group_id"`
+	Kind         string `json:"kind"` // "geosite" or "domain"
+}
+
+// DetectOverlaps inspects groups in panel priority order and reports shadowed geosite categories
+// or exact/domain rules without changing priority.
+func DetectOverlaps(groups []Group, site *geo.Site) []Overlap {
+	seenGeo := map[string]int64{}
+	seenRule := map[string]int64{}
+	seenPair := map[string]bool{}
+	var out []Overlap
+	add := func(kind, rule string, hi, lo int64) {
+		if hi == lo {
+			return
+		}
+		k := fmt.Sprintf("%s|%s|%d|%d", kind, rule, hi, lo)
+		if seenPair[k] {
+			return
+		}
+		seenPair[k] = true
+		out = append(out, Overlap{Rule: rule, HigherGroup: hi, LowerGroup: lo, Kind: kind})
+	}
+	for i, g := range groups {
+		for _, c := range g.Geosite {
+			cn := strings.ToLower(strings.TrimSpace(c))
+			if cn == "" {
+				continue
+			}
+			if prev, ok := seenGeo[cn]; ok {
+				add("geosite", "geosite:"+cn, prev, g.ID)
+			} else {
+				seenGeo[cn] = g.ID
+			}
+		}
+		// Build a matcher for all higher-priority groups to detect shadowed explicit domains.
+		var higher *Matcher
+		if i > 0 {
+			higher = Build(groups[:i], site)
+		}
+		for _, d := range g.Domains {
+			raw := strings.TrimSpace(d)
+			if raw == "" {
+				continue
+			}
+			norm := strings.ToLower(raw)
+			if prev, ok := seenRule[norm]; ok {
+				add("domain", raw, prev, g.ID)
+				continue
+			}
+			seenRule[norm] = g.ID
+			if higher != nil && !strings.HasPrefix(raw, "regexp:") && !strings.HasPrefix(norm, "keyword:") && !strings.Contains(norm, "*") {
+				probe := strings.TrimPrefix(strings.TrimPrefix(norm, "domain:"), "full:")
+				if hi := higher.Match(probe); hi != 0 {
+					add("domain", raw, hi, g.ID)
+				}
+			}
+		}
+	}
+	return out
 }

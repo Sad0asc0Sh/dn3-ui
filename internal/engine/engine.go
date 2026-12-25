@@ -24,14 +24,17 @@ import (
 
 // GroupConf is a DNS group forwarded through this engine.
 type GroupConf struct {
-	ID            int64        `json:"id"`
-	Name          string       `json:"name"`
-	Layer         string       `json:"layer"`
-	Domains       []string     `json:"domains"`
-	Geosite       []string     `json:"geosite"`
-	Pool          string       `json:"pool,omitempty"`
-	L7IngressIPv4 string       `json:"l7_ingress_ipv4,omitempty"`
-	Ports         []store.Port `json:"ports,omitempty"`
+	ID             int64        `json:"id"`
+	Name           string       `json:"name"`
+	Layer          string       `json:"layer"`
+	Domains        []string     `json:"domains"`
+	Geosite        []string     `json:"geosite"`
+	Pool           string       `json:"pool,omitempty"`
+	Pools          []string     `json:"pools,omitempty"`
+	IsolationMode  string       `json:"l4_isolation,omitempty"` // "strict" or "legacy"
+	OverflowAction string       `json:"l4_overflow,omitempty"`  // "fail" or "direct"
+	L7IngressIPv4  string       `json:"l7_ingress_ipv4,omitempty"`
+	Ports          []store.Port `json:"ports,omitempty"`
 }
 
 // ClientConf is a whitelist client as the engine sees it.
@@ -80,7 +83,9 @@ type Stats struct {
 	L4Conns int64            `json:"l4_conns"`
 	Open    int64            `json:"open"`
 	Usage   map[string]int64 `json:"usage"` // client IP -> bytes
-	L4Maps  int              `json:"l4_maps"`
+	L4Maps       int              `json:"l4_maps"`
+	L4Conflicts  int64            `json:"l4_conflicts,omitempty"`
+	L4Overwrites int64            `json:"l4_overwrites,omitempty"`
 }
 
 // Engine runs the proxies for one Config.
@@ -263,27 +268,43 @@ func (e *Engine) apply(cfg Config) error {
 }
 
 // MapL4 points a client's traffic to a group's pool IP at the real address of name.
+// For "strict" groups, returns the dynamically isolated L4Lease{PoolIP, RealIP, TTL, Overflow}.
 func (e *Engine) MapL4(ctx context.Context, groupID int64, client netip.Addr, name string) (netip.Addr, error) {
-	c := e.cfg.Load()
-	g := c.groups[groupID]
-	if g == nil || g.Layer != "L4" {
-		return netip.Addr{}, fmt.Errorf("group %d is not a Layer 4 group on this server", groupID)
-	}
-	ips, err := e.res.Load().LookupIP(ctx, name, false)
+	lease, err := e.MapL4Lease(ctx, groupID, client, name)
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	var real netip.Addr
+	return lease.RealIP, nil
+}
+
+// MapL4Lease resolves name and installs either a strict 2D (client, pool_ip) lease or a legacy 1D mapping.
+func (e *Engine) MapL4Lease(ctx context.Context, groupID int64, client netip.Addr, name string) (L4Lease, error) {
+	c := e.cfg.Load()
+	g := c.groups[groupID]
+	if g == nil || g.Layer != "L4" {
+		return L4Lease{}, fmt.Errorf("group %d is not a Layer 4 group on this server", groupID)
+	}
+	ips, err := e.res.Load().LookupIP(ctx, name, false)
+	if err != nil {
+		return L4Lease{}, err
+	}
+	var allowed []netip.Addr
 	for _, ip := range ips {
 		if e.allowedDest(ip) {
-			real = ip
-			break
+			allowed = append(allowed, ip.Unmap())
 		}
 	}
-	if !real.IsValid() {
-		return netip.Addr{}, fmt.Errorf("%s has no public address", name)
+	if len(allowed) == 0 {
+		return L4Lease{}, fmt.Errorf("%s has no public address", name)
 	}
-	return real, e.l4.mapClient(groupID, client, real)
+	if groupIsolationMode(*g) == L4ModeStrict {
+		return e.l4.mapIsolated(g, client, name, allowed)
+	}
+	if err := e.l4.mapClient(groupID, client, allowed[0]); err != nil {
+		return L4Lease{}, err
+	}
+	pool, _ := netip.ParseAddr(g.Pool)
+	return L4Lease{PoolIP: pool, RealIP: allowed[0], TTL: 30, Isolated: false}, nil
 }
 
 // Stats returns counters since the previous call.
@@ -299,6 +320,7 @@ func (e *Engine) Stats() Stats {
 	}
 	s.L4Up, s.L4Down, s.L4Conns = e.l4.counters()
 	s.L4Maps = e.l4.mappings()
+	s.L4Conflicts, s.L4Overwrites = e.l4.alloc.DrainMetrics()
 	e.usageMu.Lock()
 	s.Usage = e.usage
 	e.usage = map[string]int64{}

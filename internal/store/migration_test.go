@@ -104,5 +104,28 @@ func TestBaselineMigrationsFreshAndUpgrade(t *testing.T) {
 		if err != nil || gotCDN.Layer != "DIRECT_CDN" || gotCDN.CDNProfile != "xbox-pilot" {
 			t.Fatalf("read v4 DIRECT_CDN group=%+v err=%v", gotCDN, err)
 		}
+
+		// Migration #5: pre-existing L4 group migrated safely to legacy, while new strict L4 group persists multi-IP pools.
+		if g5.L4Isolation != "legacy" || g5.L4Overflow != "fail" {
+			t.Fatalf("migrated v2 L4 group should default to legacy/fail for backward compatibility, got %q/%q", g5.L4Isolation, g5.L4Overflow)
+		}
+		gIso := &Group{
+			Name:        "Supercell Isolated",
+			Enabled:     true,
+			Layer:       "L4",
+			NodeID:      1,
+			PoolIP:      "144.31.139.228",
+			L4Pools:     []string{"144.31.139.228", "144.31.139.229"},
+			L4Isolation: "strict",
+			L4Overflow:  "fail",
+			Ports:       []Port{{Proto: "tcp", From: 9339}},
+		}
+		if err := d.SaveGroup(gIso); err != nil {
+			t.Fatalf("save v5 strict L4 group failed: %v", err)
+		}
+		gotIso, err := d.Group(gIso.ID)
+		if err != nil || gotIso.L4Isolation != "strict" || len(gotIso.L4Pools) != 2 {
+			t.Fatalf("read v5 strict L4 group=%+v err=%v", gotIso, err)
+		}
 	})
 }

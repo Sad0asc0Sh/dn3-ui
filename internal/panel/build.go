@@ -108,7 +108,22 @@ func (p *Panel) Rebuild() {
 		}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
+			r.L4Isolation = g.L4Isolation
+			if r.L4Isolation == "" {
+				r.L4Isolation = engine.L4ModeLegacy
+			}
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
+			for _, ps := range g.L4Pools {
+				if pa, err := netip.ParseAddr(ps); err == nil && pa.Is4() {
+					r.PoolIPs = append(r.PoolIPs, pa.Unmap())
+				}
+			}
+			if len(r.PoolIPs) == 0 && r.Pool.IsValid() {
+				r.PoolIPs = []netip.Addr{r.Pool}
+			}
+			if !r.Pool.IsValid() && len(r.PoolIPs) > 0 {
+				r.Pool = r.PoolIPs[0]
+			}
 			if !r.Pool.IsValid() {
 				continue
 			}
@@ -180,7 +195,19 @@ func (p *Panel) Rebuild() {
 			if g.Layer == "DIRECT_CDN" || g.NodeID != n.ID || !g.Enabled {
 				continue
 			}
-			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, L7IngressIPv4: g.L7IngressIPv4})
+			cfg.Groups = append(cfg.Groups, engine.GroupConf{
+				ID:             g.ID,
+				Name:           g.Name,
+				Layer:          g.Layer,
+				Domains:        g.Domains,
+				Geosite:        g.Geosite,
+				Pool:           g.PoolIP,
+				Pools:          g.L4Pools,
+				IsolationMode:  g.L4Isolation,
+				OverflowAction: g.L4Overflow,
+				Ports:          g.Ports,
+				L7IngressIPv4:  g.L7IngressIPv4,
+			})
 		}
 		if n.Local {
 			if err := p.Engine.Apply(cfg); err != nil {

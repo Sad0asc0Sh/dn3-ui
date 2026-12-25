@@ -93,4 +93,57 @@
 ### ۵. مسیر Rollback
 - بازگشت آنی بدون ری‌استارت به رفتار تک-IP سابق از طریق `PUT /api/v1/settings/dns` با `{"l7_failover": {"enabled": false}}` (فوراً به موتور محلی و نودها اعمال می‌شود).
 
+---
+
+## مرحله ۴: L4 Isolation (`strict` پیش‌فرض + نگاشت دوبعدی `nftables`)
+
+### ۱. تست‌های خودکار و بیلد
+- `go test -count=1 -v ./internal/...` — **PASS** (کل ۱۱ پکیج دارای تست)
+  - `TestL4StrictIsolationMultiPoolAndSingleIPConflict`: رد استخر غیرقابل‌مسیریابی، تخصیص دو Pool IP مستقل (`p1`, `p2`) به دو بازی همزمان برای یک کلاینت (یا دو بازیکن پشت یک CGNAT)، اشتراک ایمن `p1` بین دو کلاینت متفاوت، پایداری Sticky روی پاسخ Round-Robin، بازگرداندن صریح `ErrL4IsolationConflict` به‌جای بازنویسی بی‌صدا هنگام اشباع، و محافظت قطعی توسط `conntrack` فعال حتی پس از انقضای TTL.
+  - `TestL4RulesetStrict2DAndLegacy1D`: تایید تولید دقیق `set g5_k` + `map g5_m` (`ipv4_addr . ipv4_addr : ipv4_addr`) در حالت `strict` و حفظ دقیق `map g2` در حالت `legacy` (Rollback).
+  - `TestDNSL4StrictIsolationPerDomainRecentAndPolicyRebuildPreservation`: کلید `(group, client, name)` در `dnssrv.recent`، عدم تخلیه `recent` لایه ۴ هنگام `SetPolicy` نامرتبط (رفع یافته ۶ ممیزی)، و بازگشت صریح `SERVFAIL` با برچسب `l4 isolation conflict`.
+  - `TestDetectOverlapsReadOnlyDiagnostics`: تشخیص خواندنی همپوشانی اولویت گروه‌ها (`geosite:anthropic` و دامنه‌های پوشانده‌شده) بدون تغییر ترتیب گروه‌ها (`GET /api/v1/groups/overlaps`).
+  - `TestBaselineMigrationsFreshAndUpgrade`: ارتقای کامل دیتابیس از `v2 -> v3 (l7_ingress_ipv4) -> v4 (cdn_profile) -> v5 (l4_isolation, l4_overflow, l4_pools)` با حفظ `l4_isolation='legacy'` برای گروه‌های موجود و ذخیره `strict` برای گروه‌های جدید.
+- `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./... && go build ./...` — **PASS**
+- `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...` — **PASS**
+- `cd web && npm run check && npm run build` — **PASS** (`8 pages`)
+
+### ۲. سازگاری با سرویس‌های فعلی
+- گروه‌های L4 موجود در دیتابیس (`Supercell - TCP 9339`, `game`, `Riot Friends`) در Migration `#5` به‌صورت ایمن با `l4_isolation='legacy'` مهاجرت می‌کنند تا روی سرور تک-IP فعلی (`144.31.139.228`) هیچ قطعی ناخواسته‌ای رخ ندهد؛ در عین حال هر بازنویسی مقصد در شمارنده `L4Overwrites` ثبت و در `POST /api/v1/groups/check` ظرفیت واقعی ایزوله‌سازی (`isolation_capacity=1`) همراه با هشدار صریح گزارش می‌شود.
+- گروه‌های L4 جدید به‌صورت پیش‌فرض با `l4_isolation='strict'` و `l4_overflow='fail'` ایجاد می‌شوند.
+- قرارداد mTLS `POST /v1/map` کاملاً با نودهای قدیمی سازگار است (در نبود فیلد `pool` در پاسخ نود قدیمی، پنل از `g.Pool` استفاده می‌کند).
+
+### ۳. عملکرد (Performance)
+- افزودن `singleflight` روی `dnssrv.mapL4` مانع ارسال RPCهای موازی تکراری به نود هنگام پرس‌وجوی همزمان یک بازی می‌شود.
+- `SetPolicy` دیگر کل کش `recent` لایه ۴ را روی تغییرات نامرتبط L7/کلاینت پاک نمی‌کند.
+
+### ۴. امنیت و حریم خصوصی
+- اعتبارسنجی قابل‌مسیریابی بودن استخر (`RoutablePools`): تنها IPv4های عمومی واقعاً تخصیص‌یافته روی اینترفیس نود پذیرفته می‌شوند.
+- تفکیک `ct mark` با کلید ست همراه `@g<ID>_k` تضمین می‌کند ترافیک یک گروه هرگز به گروه دیگر سرایت نکند.
+- اندپوینت `GET /api/v1/groups/overlaps` صرفاً خواندنی است و هرگز اولویت گروه‌ها را خودکار تغییر نمی‌دهد.
+
+### ۵. مسیر Rollback
+- تغییر `l4_isolation` هر گروه از `"strict"` به `"legacy"` از طریق `PUT /api/v1/groups/{id}` (یا پنل) فوراً ruleset گروه را بدون ری‌استارت به نگاشت تک‌بعدی سابق بازمی‌گرداند.
+
+---
+
+## دستورات اجرای آزمایش در محیط Staging لینوکس (پیش از هرگونه تصمیم Production)
+
+```bash
+# ۱. تست Race Detector کامل روی لینوکس (شامل تست‌های nft و سوکت‌های Unix):
+go test -race -count=1 ./...
+
+# ۲. بررسی سینتکس واقعی کرنل nftables روی ruleset تولیدی (نیاز به nft >= 0.9.4 و NET_ADMIN در محیط ایزوله):
+# nft -c -f /path/to/staging-ruleset.nft
+
+# ۳. بیلد باینری‌های لینوکس Staging و ابزار پروب شبکه مشتری:
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/dns-ui-staging-linux-amd64 ./cmd/dns-ui
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/cdn-probe-windows-amd64.exe ./cmd/cdn-probe
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/cdn-probe-linux-amd64 ./cmd/cdn-probe
+
+# ۴. اجرای آزمایشی پروب شبکه مشتری (حالت dry-run قبل از اتصال به پنل Staging):
+./dist/cdn-probe-windows-amd64.exe -dry-run -profile pilot-ir -vantage client-ir-isp -port 80 -proto http
+```
+
+
 

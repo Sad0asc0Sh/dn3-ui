@@ -23,6 +23,8 @@ type GroupRule struct {
 	Layer         int // logs.L7, logs.L4 or logs.DirectCDN
 	NodeID        int64
 	Pool          netip.Addr
+	PoolIPs       []netip.Addr
+	L4Isolation   string // "strict" or "legacy"
 	L7IngressIPv4 netip.Addr
 	CDNProfile    string
 }

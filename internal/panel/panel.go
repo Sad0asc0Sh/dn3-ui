@@ -218,12 +218,28 @@ func (p *Panel) loadCert() error {
 
 type mapper struct{ p *Panel }
 
-func (m mapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) error {
+func (m mapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) (dnssrv.L4Lease, error) {
 	if n, err := m.p.DB.LocalNode(); err == nil && n.ID == nodeID {
-		_, err := m.p.Engine.MapL4(ctx, groupID, client, name)
-		return err
+		le, err := m.p.Engine.MapL4Lease(ctx, groupID, client, name)
+		if err != nil {
+			return dnssrv.L4Lease{}, err
+		}
+		pIP := le.PoolIP
+		if !pIP.IsValid() {
+			pIP = pool
+		}
+		return dnssrv.L4Lease{PoolIP: pIP, RealIP: le.RealIP, TTL: le.TTL, Reused: le.Reused, Isolated: le.Isolated, Overflow: le.Overflow}, nil
 	}
-	return m.p.nodes.mapL4(ctx, nodeID, groupID, client, name)
+	resp, err := m.p.nodes.mapL4(ctx, nodeID, groupID, client, name)
+	if err != nil {
+		return dnssrv.L4Lease{}, err
+	}
+	pIP := pool
+	if a, perr := netip.ParseAddr(resp.Pool); perr == nil && a.IsValid() {
+		pIP = a
+	}
+	rIP, _ := netip.ParseAddr(resp.Real)
+	return dnssrv.L4Lease{PoolIP: pIP, RealIP: rIP, TTL: resp.TTL, Reused: resp.Reused, Isolated: resp.Isolated, Overflow: resp.Overflow}, nil
 }
 
 // requestRestart asks main to restart the process (after a restore or an update).

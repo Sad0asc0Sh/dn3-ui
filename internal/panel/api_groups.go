@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/engine"
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -60,12 +61,15 @@ type PoolState struct {
 
 // GroupCheck is the answer of the collision check.
 type GroupCheck struct {
-	OK      bool              `json:"ok"`
-	Error   string            `json:"error,omitempty"`
-	Pool    string            `json:"pool,omitempty"` // the pool IP that would be used
-	Pools   []PoolState       `json:"pools"`
-	Alt     map[string]string `json:"alt"` // other node id -> a free pool IP there
-	Invalid []int             `json:"invalid,omitempty"`
+	OK                bool              `json:"ok"`
+	Error             string            `json:"error,omitempty"`
+	Warning           string            `json:"warning,omitempty"`
+	Pool              string            `json:"pool,omitempty"` // the primary pool IP that would be used
+	FreePools         []string          `json:"free_pools,omitempty"`
+	IsolationCapacity int               `json:"isolation_capacity"`
+	Pools             []PoolState       `json:"pools"`
+	Alt               map[string]string `json:"alt"` // other node id -> a free pool IP there
+	Invalid           []int             `json:"invalid,omitempty"`
 }
 
 // reserved lists the ports this server itself uses on its main address.
@@ -230,6 +234,13 @@ func (p *Panel) check(g *store.Group) (*GroupCheck, error) {
 	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Groups < cands[j].Groups })
 	out.Pool = cands[0].IP
+	for _, c := range cands {
+		out.FreePools = append(out.FreePools, c.IP)
+	}
+	out.IsolationCapacity = len(cands)
+	if out.IsolationCapacity == 1 && (len(g.Domains) > 1 || len(g.Geosite) > 0 || hasWildcardOrRegex(g.Domains)) {
+		out.Warning = "Only 1 pool IP available on this server: two concurrent game destinations on the same port cannot be isolated on a single IPv4. Add more routable pool IPs for multi-destination strict isolation."
+	}
 	if g.ID != 0 {
 		if cur, err := p.DB.Group(g.ID); err == nil && cur.NodeID == g.NodeID {
 			for _, c := range cands {
@@ -241,6 +252,15 @@ func (p *Panel) check(g *store.Group) (*GroupCheck, error) {
 	}
 	out.OK = true
 	return out, nil
+}
+
+func hasWildcardOrRegex(doms []string) bool {
+	for _, d := range doms {
+		if strings.Contains(d, "*") || strings.HasPrefix(d, "regexp:") || strings.HasPrefix(strings.ToLower(d), "domain:") {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *webServer) checkGroupAPI(rw http.ResponseWriter, r *http.Request) {
@@ -371,6 +391,50 @@ func (p *Panel) validateGroup(g *store.Group) error {
 			return errors.New(c.Error)
 		}
 		g.PoolIP = c.Pool
+		iso := strings.ToLower(strings.TrimSpace(g.L4Isolation))
+		if iso == "" {
+			if g.ID == 0 {
+				iso = engine.L4ModeStrict // default strict for newly created L4 groups
+			} else {
+				iso = engine.L4ModeLegacy
+			}
+		}
+		if iso != engine.L4ModeStrict && iso != engine.L4ModeLegacy {
+			return errors.New("l4_isolation must be strict or legacy")
+		}
+		g.L4Isolation = iso
+		ov := strings.ToLower(strings.TrimSpace(g.L4Overflow))
+		if ov == "" {
+			ov = engine.L4OverflowFail
+		}
+		if ov != engine.L4OverflowFail && ov != engine.L4OverflowDirect {
+			return errors.New("l4_overflow must be fail or direct")
+		}
+		g.L4Overflow = ov
+		// Validate explicit multi-IP L4 pools against target node's configured pool.
+		if len(g.L4Pools) > 0 {
+			nodePoolSet := map[string]bool{}
+			for _, ip := range n.Pool {
+				nodePoolSet[ip] = true
+			}
+			var clean []string
+			seen := map[string]bool{}
+			for _, ip := range g.L4Pools {
+				ip = strings.TrimSpace(ip)
+				if !nodePoolSet[ip] {
+					return fmt.Errorf("%s is not a pool IP of %s", ip, n.Name)
+				}
+				if !seen[ip] {
+					seen[ip] = true
+					clean = append(clean, ip)
+				}
+			}
+			g.L4Pools = clean
+		} else if g.L4Isolation == engine.L4ModeStrict && g.PoolAuto && len(c.FreePools) > 0 {
+			g.L4Pools = c.FreePools
+		} else if g.PoolIP != "" {
+			g.L4Pools = []string{g.PoolIP}
+		}
 		for i := range g.Ports {
 			if g.Ports[i].To == g.Ports[i].From {
 				g.Ports[i].To = 0
@@ -396,8 +460,11 @@ func (w *webServer) getGroup(rw http.ResponseWriter, r *http.Request) {
 func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 	var input struct {
 		store.Group
-		Ingress    *string `json:"l7_ingress_ipv4"`
-		CDNProfile *string `json:"cdn_profile"`
+		Ingress     *string  `json:"l7_ingress_ipv4"`
+		CDNProfile  *string  `json:"cdn_profile"`
+		L4Isolation *string  `json:"l4_isolation"`
+		L4Overflow  *string  `json:"l4_overflow"`
+		L4Pools     []string `json:"l4_pools"`
 	}
 	if err := readJSON(r, &input); err != nil {
 		writeErr(rw, 400, err.Error())
@@ -416,12 +483,26 @@ func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 		g.Position, g.Created = before.Position, before.Created
 		g.L7IngressIPv4 = before.L7IngressIPv4
 		g.CDNProfile = before.CDNProfile
+		g.L4Isolation = before.L4Isolation
+		g.L4Overflow = before.L4Overflow
+		if input.L4Pools == nil {
+			g.L4Pools = before.L4Pools
+		}
 	}
 	if input.Ingress != nil {
 		g.L7IngressIPv4 = *input.Ingress
 	}
 	if input.CDNProfile != nil {
 		g.CDNProfile = *input.CDNProfile
+	}
+	if input.L4Isolation != nil {
+		g.L4Isolation = *input.L4Isolation
+	}
+	if input.L4Overflow != nil {
+		g.L4Overflow = *input.L4Overflow
+	}
+	if input.L4Pools != nil {
+		g.L4Pools = input.L4Pools
 	}
 	if err := w.p.validateGroup(&g); err != nil {
 		writeErr(rw, 400, err.Error())
@@ -584,6 +665,41 @@ func (w *webServer) orderGroups(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.p.Rebuild()
 	writeJSON(rw, map[string]bool{"ok": true})
+}
+
+// groupOverlaps returns read-only priority shadowing warnings between enabled DNS groups
+// without altering group order or priority.
+func (w *webServer) groupOverlaps(rw http.ResponseWriter, r *http.Request) {
+	gs, err := w.p.DB.Groups()
+	if err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
+	names := map[int64]string{}
+	var mg []match.Group
+	for _, g := range gs {
+		names[g.ID] = g.Name
+		if !g.Enabled {
+			continue
+		}
+		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
+	}
+	var site = w.p.Geo.Get().Site
+	raw := match.DetectOverlaps(mg, site)
+	type overlapOut struct {
+		match.Overlap
+		HigherGroupName string `json:"higher_group_name"`
+		LowerGroupName  string `json:"lower_group_name"`
+	}
+	out := make([]overlapOut, 0, len(raw))
+	for _, ov := range raw {
+		out = append(out, overlapOut{
+			Overlap:         ov,
+			HigherGroupName: names[ov.HigherGroup],
+			LowerGroupName:  names[ov.LowerGroup],
+		})
+	}
+	writeJSON(rw, map[string]any{"overlaps": out, "count": len(out)})
 }
 
 // geoSites lists every geosite.dat category for the group editor search.

@@ -142,6 +142,16 @@ type MapRequest struct {
 	Name   string `json:"name"`
 }
 
+// MapResponse returns the installed Layer 4 lease (pool IP + real IP + TTL).
+type MapResponse struct {
+	Pool     string `json:"pool,omitempty"`
+	Real     string `json:"real"`
+	TTL      uint32 `json:"ttl,omitempty"`
+	Reused   bool   `json:"reused,omitempty"`
+	Isolated bool   `json:"isolated,omitempty"`
+	Overflow string `json:"overflow,omitempty"`
+}
+
 // IsJoined reports whether dir holds a node identity.
 func IsJoined(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, "node", "node.json"))
@@ -502,13 +512,23 @@ func (s *Server) mapL4(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad client", 400)
 		return
 	}
-	real, err := s.eng.MapL4(r.Context(), m.Group, c, m.Name)
+	lease, err := s.eng.MapL4Lease(r.Context(), m.Group, c, m.Name)
 	if err != nil {
 		w.WriteHeader(502)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]string{"real": real.String()})
+	resp := MapResponse{
+		Real:     lease.RealIP.String(),
+		TTL:      lease.TTL,
+		Reused:   lease.Reused,
+		Isolated: lease.Isolated,
+		Overflow: lease.Overflow,
+	}
+	if lease.PoolIP.IsValid() {
+		resp.Pool = lease.PoolIP.String()
+	}
+	writeJSON(w, resp)
 }
 
 // poll returns stats since the last poll and the connection events after seq.
@@ -728,8 +748,10 @@ func (c *Client) PutConfig(ctx context.Context, cfg engine.Config) error {
 	return nil
 }
 
-func (c *Client) Map(ctx context.Context, m MapRequest) error {
-	return c.do(ctx, "POST", "/v1/map", m, nil)
+func (c *Client) Map(ctx context.Context, m MapRequest) (MapResponse, error) {
+	var resp MapResponse
+	err := c.do(ctx, "POST", "/v1/map", m, &resp)
+	return resp, err
 }
 
 func (c *Client) Poll(ctx context.Context, after int64) (Poll, error) {

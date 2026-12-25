@@ -305,16 +305,16 @@ func isConnErr(err error) bool {
 	return false
 }
 
-func (m *nodeManager) mapL4(ctx context.Context, nodeID, groupID int64, client netip.Addr, name string) error {
+func (m *nodeManager) mapL4(ctx context.Context, nodeID, groupID int64, client netip.Addr, name string) (node.MapResponse, error) {
 	r := m.get(nodeID)
 	if r == nil {
-		return errors.New("node is not connected")
+		return node.MapResponse{}, errors.New("node is not connected")
 	}
 	r.mu.Lock()
 	c := r.client
 	r.mu.Unlock()
 	if c == nil {
-		return errors.New("node is not connected")
+		return node.MapResponse{}, errors.New("node is not connected")
 	}
 	return c.Map(ctx, node.MapRequest{Group: groupID, Client: client.String(), Name: name})
 }
