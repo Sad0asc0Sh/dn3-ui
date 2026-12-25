@@ -263,7 +263,7 @@ build_web() {
 build_binaries() {
   local i=0 n=${#TARGETS[@]} arch out left right w t0 secs built ldflags
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  ldflags="-s -w -X $VERSION_PKG.Version=$VERSION -X $VERSION_PKG.Commit=$COMMIT -X $VERSION_PKG.Built=$built"
+  ldflags="-s -w -X $VERSION_PKG.Version=$VERSION -X $VERSION_PKG.Commit=$COMMIT -X $VERSION_PKG.Built=$built -X $VERSION_PKG.Repo=${DNS_UI_REPO:-Sad0asc0Sh/dn3-ui}"
   mkdir -p dist
   rm -f dist/dns-ui-linux-* dist/sha256sums.txt
   msg "Building binaries..."

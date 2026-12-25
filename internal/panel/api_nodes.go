@@ -12,6 +12,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/version"
 )
 
 type poolUse struct {
@@ -88,9 +89,6 @@ func (w *webServer) listNodes(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, out)
 }
 
-// dockerRepo is the image a node in Docker runs, in the panel's version.
-const dockerRepo = "ghcr.io/sir-mmd/dns-ui"
-
 // joinToken creates a fresh install token for a node (valid 30 minutes, used once) and returns
 // the install command for a server with systemd and the docker run command for the image.
 func (w *webServer) joinToken(r *http.Request, n *store.Node) (string, string, error) {
@@ -113,7 +111,7 @@ func (w *webServer) joinToken(r *http.Request, n *store.Node) (string, string, e
 		base, sum, t.Encode())
 	// the token is used once, so it may stay in the container's settings after the join
 	docker := fmt.Sprintf("docker run -d --name dns-ui --network host --cap-add NET_ADMIN --restart unless-stopped -v dns-ui:/etc/dns-ui -e DNS_UI_JOIN='%s' %s:%s",
-		t.Encode(), dockerRepo, versionString())
+		t.Encode(), version.DockerImage(), versionString())
 	return install, docker, nil
 }
 

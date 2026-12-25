@@ -20,7 +20,13 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/version"
 )
 
-const releasesAPI = "https://api.github.com/repos/Sir-MmD/dns-ui/releases/latest"
+func releasesAPI() string {
+	return "https://api.github.com/repos/" + version.UpdateRepo() + "/releases/latest"
+}
+
+func releaseDownloadBase(tag string) string {
+	return "https://github.com/" + version.UpdateRepo() + "/releases/download/" + tag
+}
 
 func versionString() string { return version.Version }
 
@@ -35,8 +41,9 @@ type release struct {
 }
 
 func fetchRelease(ctx context.Context) (*release, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", releasesAPI, nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", releasesAPI(), nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "dns-ui/"+version.Version)
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		return nil, err
@@ -52,9 +59,11 @@ func fetchRelease(ctx context.Context) (*release, error) {
 	return &r, json.NewDecoder(resp.Body).Decode(&r)
 }
 
-// newer compares v1.2.3 style tags.
+// newer compares v1.2.3 and suffixed tags (e.g. v0.3.0 > v0.2.0-l7.1, v0.3.0-l7.2 > v0.3.0-l7.1).
 func newer(a, b string) bool {
-	pa, pb := strings.Split(strings.TrimPrefix(strings.Split(a, "-")[0], "v"), "."), strings.Split(strings.TrimPrefix(strings.Split(b, "-")[0], "v"), ".")
+	coreA, sufA, hasA := strings.Cut(strings.TrimPrefix(strings.TrimSpace(a), "v"), "-")
+	coreB, sufB, hasB := strings.Cut(strings.TrimPrefix(strings.TrimSpace(b), "v"), "-")
+	pa, pb := strings.Split(coreA, "."), strings.Split(coreB, ".")
 	for i := 0; i < 3; i++ {
 		var x, y int
 		if i < len(pa) {
@@ -67,7 +76,65 @@ func newer(a, b string) bool {
 			return x > y
 		}
 	}
+	if !hasA && !hasB {
+		return false
+	}
+	if !hasA && hasB {
+		return isPreRelease(sufB) // v0.3.0 > v0.3.0-rc1 / v0.3.0-dev / v0.3.0-staging.1
+	}
+	if hasA && !hasB {
+		return !isPreRelease(sufA) // v0.2.0-l7.1 > v0.2.0, but v0.3.0-rc1 < v0.3.0
+	}
+	if preA, preB := isPreRelease(sufA), isPreRelease(sufB); preA != preB {
+		return !preA // post-release suffix (v0.3.0-l7.1) > pre-release (v0.3.0-rc1 / v0.3.0-dev)
+	}
+	return compareSuffix(sufA, sufB) > 0
+}
+
+func isPreRelease(suf string) bool {
+	s := strings.ToLower(suf)
+	for _, p := range []string{"dev", "alpha", "beta", "rc", "staging", "pre"} {
+		if s == p || strings.HasPrefix(s, p) {
+			return true
+		}
+	}
 	return false
+}
+
+func compareSuffix(a, b string) int {
+	ta := strings.FieldsFunc(strings.ToLower(a), func(r rune) bool { return r == '.' || r == '-' })
+	tb := strings.FieldsFunc(strings.ToLower(b), func(r rune) bool { return r == '.' || r == '-' })
+	n := len(ta)
+	if len(tb) > n {
+		n = len(tb)
+	}
+	for i := 0; i < n; i++ {
+		if i >= len(ta) {
+			return -1
+		}
+		if i >= len(tb) {
+			return 1
+		}
+		var na, nb int
+		_, ea := fmt.Sscanf(ta[i], "%d", &na)
+		_, eb := fmt.Sscanf(tb[i], "%d", &nb)
+		if ea == nil && eb == nil && fmt.Sprint(na) == ta[i] && fmt.Sprint(nb) == tb[i] {
+			if na != nb {
+				if na > nb {
+					return 1
+				}
+				return -1
+			}
+			continue
+		}
+		if ta[i] != tb[i] {
+			if ta[i] > tb[i] {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 // checkUpdate asks GitHub for the latest release and stores what it found.
@@ -184,6 +251,7 @@ func (p *Panel) applyUpdate(ctx context.Context, step func(string)) error {
 
 func download(ctx context.Context, url, path string, h io.Writer) error {
 	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req.Header.Set("User-Agent", "dns-ui/"+version.Version)
 	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
 	if err != nil {
 		return err
@@ -206,6 +274,7 @@ func download(ctx context.Context, url, path string, h io.Writer) error {
 
 func downloadBytes(ctx context.Context, url string) ([]byte, error) {
 	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req.Header.Set("User-Agent", "dns-ui/"+version.Version)
 	resp, err := (&http.Client{Timeout: time.Minute}).Do(req)
 	if err != nil {
 		return nil, err
@@ -223,7 +292,7 @@ func binarySum(ctx context.Context, arch string) (string, error) {
 	if arch == runtime.GOARCH {
 		return exeSum()
 	}
-	sums, err := downloadBytes(ctx, "https://github.com/Sir-MmD/dns-ui/releases/download/"+version.Version+"/sha256sums.txt")
+	sums, err := downloadBytes(ctx, releaseDownloadBase(version.Version)+"/sha256sums.txt")
 	if err != nil {
 		return "", err
 	}
