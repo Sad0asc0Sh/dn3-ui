@@ -272,10 +272,13 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		}
 		w.audit(r, "change", "Settings changed", "DNS server", "saved")
 	case config.KeyCDN:
-		v := config.LoadCDN(w.p.DB)
+		var v cdn.Config
 		if err := json.Unmarshal(body, &v); err != nil {
 			fail(err.Error())
 			return
+		}
+		if v.Profiles == nil {
+			v = config.LoadCDN(w.p.DB)
 		}
 		clean := cdn.Config{Profiles: map[string]cdn.Profile{}}
 		for name, p := range v.Profiles {
@@ -293,9 +296,26 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 				fail("CDN profile name cannot be empty")
 				return
 			}
+			if strings.ContainsAny(p.Name, " \t\r\n") {
+				fail("CDN profile name cannot contain spaces")
+				return
+			}
 			clean.Profiles[p.Name] = p
 		}
-		w.p.DB.PutJSON(config.KeyCDN, clean)
+		if groups, err := w.p.DB.Groups(); err == nil {
+			for _, g := range groups {
+				if g.Layer == "DIRECT_CDN" && g.CDNProfile != "" {
+					if _, ok := clean.Profiles[strings.ToLower(strings.TrimSpace(g.CDNProfile))]; !ok {
+						fail(fmt.Sprintf("CDN profile %q is used by DNS group %q", g.CDNProfile, g.Name))
+						return
+					}
+				}
+			}
+		}
+		if err := w.p.DB.PutJSON(config.KeyCDN, clean); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
 		if w.p.CDN != nil {
 			w.p.CDN.UpdateConfig(clean)
 		}
@@ -303,7 +323,17 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			_ = w.p.DNS.Resolver().FlushCache(string(resolver.PartDirectCDN))
 		}
 		w.p.Rebuild()
-		w.audit(r, "change", "Settings changed", "Direct CDN profiles", "saved")
+		var summary []string
+		for name, p := range clean.Profiles {
+			summary = append(summary, name+"="+p.RolloutMode)
+		}
+		sort.Strings(summary)
+		details := "Direct CDN"
+		if len(summary) > 0 {
+			details += ": " + strings.Join(summary, ", ")
+		}
+		w.audit(r, "change", "Settings changed", details, "saved")
+		out["cdn"] = clean
 	case config.KeyGeo:
 		v := config.LoadGeo(w.p.DB)
 		if err := json.Unmarshal(body, &v); err != nil {

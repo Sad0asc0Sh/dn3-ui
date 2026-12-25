@@ -212,18 +212,21 @@ func LoadUpdate(db *store.DB) Update {
 }
 
 func LoadCDN(db *store.DB) cdn.Config {
-	v := cdn.DefaultConfig()
-	db.GetJSON(KeyCDN, &v)
-	if v.Profiles == nil {
-		v.Profiles = map[string]cdn.Profile{}
+	var raw cdn.Config
+	if err := db.GetJSON(KeyCDN, &raw); err != nil || raw.Profiles == nil {
+		return cdn.DefaultConfig()
 	}
-	for k, p := range v.Profiles {
+	out := cdn.Config{Profiles: make(map[string]cdn.Profile, len(raw.Profiles))}
+	for k, p := range raw.Profiles {
 		if p.Name == "" {
 			p.Name = k
 		}
-		v.Profiles[k] = p.Normalize()
+		p = p.Normalize()
+		if p.Name != "" {
+			out.Profiles[p.Name] = p
+		}
 	}
-	return v
+	return out
 }
 
 var pathRe = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)

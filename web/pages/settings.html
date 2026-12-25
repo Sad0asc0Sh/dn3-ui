@@ -34,6 +34,13 @@
 .upd-steps li.done{ color:var(--text-2); } .upd-steps li.done::before{ background:var(--text-2); border-color:var(--text-2); }
 .ro{ display:flex; gap:6px; width:100%; }
 .ro .input{ color:var(--text-2); }
+.cdn-modes{ display:inline-flex; }
+.cdn-modes button{ padding:5px 10px; font-size:calc(12px*var(--fs)); }
+.cdn-modes button.on[data-mode="off"]{ background:var(--surface-2); color:var(--text); }
+.cdn-modes button.on[data-mode="shadow"]{ background:var(--warn-weak); color:var(--warn); }
+.cdn-modes button.on[data-mode="active"]{ background:var(--ok-weak); color:var(--ok); }
+.cdn-sub{ display:block; font-size:calc(11.5px*var(--fs)); color:var(--text-3); margin-top:2px; font-family:var(--font-mono); }
+.cdn-stats{ grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); margin:6px 0 12px; }
 [data-when]{ }
 </style>
 </head>
@@ -49,6 +56,7 @@
           <button class="vtab" data-tab="general"><svg class="icon icon-16"><use href="#i-sliders"></use></svg>General</button>
           <button class="vtab" data-tab="ssl"><svg class="icon icon-16"><use href="#i-lock"></use></svg>SSL</button>
           <button class="vtab" data-tab="dns"><svg class="icon icon-16"><use href="#i-globe"></use></svg>DNS Server</button>
+          <button class="vtab" data-tab="cdn"><svg class="icon icon-16"><use href="#i-route"></use></svg>Direct CDN<span class="badge" id="cdn-badge" hidden></span></button>
           <button class="vtab" data-tab="geo"><svg class="icon icon-16"><use href="#i-map"></use></svg>Geo files</button>
           <button class="vtab" data-tab="backup"><svg class="icon icon-16"><use href="#i-archive"></use></svg>Backup</button>
           <button class="vtab" data-tab="telegram"><svg class="icon icon-16"><use href="#i-send"></use></svg>Telegram</button>
@@ -123,6 +131,26 @@
               <div class="set-row"><div><b>Cache</b></div><div class="ctl"><label class="switch"><input type="checkbox" id="d-cache" aria-label="Cache"><i></i></label></div></div>
               <div class="set-row"><div><b>Answer TTL</b><small>For names in DNS groups, in seconds.</small></div><div class="ctl"><input class="input mono" id="d-ttl"></div></div>
               <div class="set-foot"><button class="btn btn--primary" data-save="dns">Save</button></div>
+            </div>
+          </section>
+
+          <!-- DIRECT CDN -->
+          <section class="spane" data-pane="cdn">
+            <div class="set-card">
+              <div class="set-title" style="display:flex;justify-content:space-between;align-items:center">Direct CDN profiles<button class="btn btn--primary" id="cdn-new"><svg class="icon icon-14"><use href="#i-plus"></use></svg>New profile</button></div>
+              <p class="help" style="padding:2px 0 10px"><b>Off</b> uses normal DNS. <b>Shadow</b> evaluates client-network probe evidence without changing answers. <b>Active</b> serves verified healthy RRset IPs directly with zero proxy traffic.</p>
+              <table class="lt inset" style="margin-bottom:8px">
+                <thead><tr><th>Profile</th><th>Rollout mode</th><th>Client-network evidence</th><th class="r" style="width:80px"></th></tr></thead>
+                <tbody id="cdn-rows"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+              </table>
+            </div>
+            <div class="set-card">
+              <div class="set-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">Client-network health<span class="btn-row"><button class="btn" id="cdn-flush"><svg class="icon icon-14"><use href="#i-trash"></use></svg>Flush CDN cache</button><button class="btn" id="cdn-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Refresh</button></span></div>
+              <div class="kvg cdn-stats" id="cdn-stats"></div>
+              <table class="lt inset" style="margin-bottom:8px">
+                <thead><tr><th>Domain</th><th>IP</th><th>Network</th><th>State</th><th class="r">Speed</th><th class="r">Stall</th><th class="r">Observed</th></tr></thead>
+                <tbody id="cdn-health-rows"><tr><td colspan="7" class="empty">No fresh probe evidence yet</td></tr></tbody>
+              </table>
             </div>
           </section>
 
@@ -247,6 +275,24 @@
       <ol class="upd-steps" id="upd-steps" hidden><li>Back up</li><li>Download</li><li>Verify checksum</li><li>Restart</li></ol>
     </div>
     <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="upd-go">Update now</button></div>
+  </div>
+</div>
+<div class="modal" id="m-cdn" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="cdn-m-title" style="max-width:540px">
+    <div class="dialog-head"><h2 id="cdn-m-title">Direct CDN profile</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="frow"><label for="cdn-name">Profile name</label><div><input class="input mono" id="cdn-name" placeholder="xbox-pilot" autocomplete="off" spellcheck="false"><div class="hint">Lowercase identifier selected on DNS Groups &gt; Direct CDN.</div></div></div>
+      <div class="frow"><label for="cdn-net">Network profile</label><div><input class="input mono" id="cdn-net" placeholder="pilot-ir" autocomplete="off" spellcheck="false"><div class="hint">Matches <span class="mono">network_profile</span> reported by client-network probes.</div></div></div>
+      <div class="frow"><label class="mid">Rollout mode</label><div><div class="radios cdn-modes" id="cdn-mode"><button type="button" data-mode="off">Off</button><button type="button" data-mode="shadow">Shadow</button><button type="button" data-mode="active">Active</button></div><div class="hint">Switching mode flushes the <span class="mono">direct_cdn</span> cache partition automatically.</div></div></div>
+      <div class="frow"><label for="cdn-ttl">Max TTL (s)</label><div><input class="input mono" type="number" min="1" max="300" id="cdn-ttl"><div class="hint">Downward cap only (1–300s). Never inflates upstream TTL.</div></div></div>
+      <div class="frow"><label for="cdn-evttl">Evidence TTL (s)</label><div><input class="input mono" type="number" min="1" max="3600" id="cdn-evttl"><div class="hint">How long probe samples stay valid (1–3600s).</div></div></div>
+      <div class="frow"><label for="cdn-tp">Min speed (Mbps)</label><div><input class="input mono" type="number" min="0.1" step="0.1" id="cdn-tp"></div></div>
+      <div class="frow"><label for="cdn-stall">Max stall (%)</label><div><input class="input mono" type="number" min="1" max="100" step="1" id="cdn-stall"></div></div>
+      <div class="frow"><label for="cdn-ans">Max answers</label><div><input class="input mono" type="number" min="1" max="4" id="cdn-ans"><div class="hint">Maximum A records returned per reply (1–4).</div></div></div>
+      <div class="frow"><label class="mid">Suppress AAAA</label><div><label class="switch"><input type="checkbox" id="cdn-no4" aria-label="Suppress AAAA"><i></i></label><div class="hint">Off by default. Ignored for DNSSEC (DO=1) queries.</div></div></div>
+      <div class="frow"><label class="mid">Suppress HTTPS/SVCB</label><div><label class="switch"><input type="checkbox" id="cdn-nosvcb" aria-label="Suppress HTTPS/SVCB"><i></i></label><div class="hint">Off by default. Ignored for DNSSEC (DO=1) queries.</div></div></div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="cdn-save">Save</button></div>
   </div>
 </div>
 <div class="modal" id="m-token" hidden>

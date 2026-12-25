@@ -6,6 +6,7 @@ interface Group {
   node_id: number; l7_ingress_ipv4?: string; cdn_profile?: string; pool_ip: string; pool_auto: boolean; ports: Port[]; queries_24h: number;
 }
 interface CDNProfile { name: string; network_profile: string; rollout_mode: string }
+interface CDNHealth { profiles?: Record<string, CDNProfile> }
 interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; pool: string[]; cc: string; joined: boolean }
 interface Clash { row: number; mine: Port; theirs: Port; group: string; pool: string }
 interface Check { ok: boolean; error?: string; pool?: string; pools: { ip: string; groups: number; clashes: Clash[] | null }[]; alt: Record<string, string>; invalid?: number[] }
@@ -20,7 +21,11 @@ start(async () => {
   const nodeOf = (id: number) => nodes.find(n => n.id === id);
 
   function fwdHtml(g: Group): string {
-    if (g.layer === 'DIRECT_CDN') return '<span class="fwd">' + icon('i-route', 'icon-14" style="color:var(--s2)') + 'Direct (no proxy)</span><div class="fwd-sub">Profile: <b>' + esc(g.cdn_profile || '-') + '</b></div>';
+    if (g.layer === 'DIRECT_CDN') {
+      const p = cdnProfiles.find(x => x.name === g.cdn_profile);
+      const mode = p ? ' · ' + esc(p.rollout_mode) : '';
+      return '<span class="fwd">' + icon('i-route', 'icon-14" style="color:var(--s2)') + 'Direct (no proxy)</span><div class="fwd-sub">Profile: <b>' + esc(g.cdn_profile || '-') + '</b>' + mode + '</div>';
+    }
     const n = nodeOf(g.node_id);
     let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? (n.local ? 'This server' : n.name) : '?') + '</span>';
     if (g.layer === 'L4') h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
@@ -44,12 +49,17 @@ start(async () => {
       : '<tr><td colspan="7" class="empty">' + (groups.length ? 'No group matches' : 'No DNS groups yet. Add one with the domains that need a foreign address.') + '</td></tr>';
   }
   async function load() {
-    [groups, nodes] = await Promise.all([get<Group[]>('groups'), get<Node[]>('nodes')]);
+    let h: CDNHealth;
+    [groups, nodes, h] = await Promise.all([
+      get<Group[]>('groups'),
+      get<Node[]>('nodes'),
+      get<CDNHealth>('cdn/health').catch(() => ({})),
+    ]);
+    cdnProfiles = Object.values(h.profiles || {}).sort((a, b) => a.name.localeCompare(b.name));
     draw();
   }
   await load();
   get<{ sites: { name: string; rules: number }[] }>('geo/sites').then(r => { sites = r.sites; }).catch(fail);
-  get<{ profiles?: Record<string, CDNProfile> }>('cdn/health').then(r => { cdnProfiles = Object.values(r.profiles || {}); }).catch(() => { /* optional */ });
   $('q').addEventListener('input', draw);
 
   // ---- editor ----
@@ -92,11 +102,16 @@ start(async () => {
     $('r-fwd').hidden = layer === 'DIRECT_CDN'; $('r-cdn').hidden = layer !== 'DIRECT_CDN';
     $('r-ingress').hidden = layer !== 'L7'; $('r-ports').hidden = layer !== 'L4'; $('r-pool').hidden = layer !== 'L4';
     if (layer === 'DIRECT_CDN') {
-      const curP = sel('f-cdn').value;
-      sel('f-cdn').innerHTML = cdnProfiles.length
-        ? cdnProfiles.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + ' (' + esc(p.rollout_mode) + ' · ' + esc(p.network_profile) + ')</option>').join('')
-        : '<option value="xbox-pilot">xbox-pilot</option>';
-      if (curP && cdnProfiles.some(p => p.name === curP)) sel('f-cdn').value = curP;
+      const curP = sel('f-cdn').value || (self && self.cdn_profile) || '';
+      const opts = cdnProfiles.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + ' (' + esc(p.rollout_mode) + ' · ' + esc(p.network_profile) + ')</option>');
+      if (curP && !cdnProfiles.some(p => p.name === curP)) {
+        opts.unshift('<option value="' + esc(curP) + '">' + esc(curP) + ' (missing)</option>');
+      }
+      if (!opts.length) {
+        opts.push('<option value="xbox-pilot">xbox-pilot</option>');
+      }
+      sel('f-cdn').innerHTML = opts.join('');
+      if (curP) sel('f-cdn').value = curP;
       checkL4();
       return;
     }
