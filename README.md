@@ -187,6 +187,15 @@ The binaries are written to `dist/`. To install one, point the installer at it:
 DNS_UI_BIN=dist/dns-ui-linux-amd64 bash install.sh
 ```
 
+## Operational Documentation & Staging Roadmap
+
+This branch (`staging/cache-cdn-v1`) aligns the codebase with the deployed `v0.2.0-l7.1` L7 ingress patch (`l7_ingress_ipv4` + loopback `PROXY v2`) and consolidates the operational catalog, audit findings, and 4-phase engineering roadmap under `docs/`:
+
+- [Service Catalog & Group Registry (FA)](docs/CATALOG-FA.md)
+- [4-Phase Architecture Roadmap (FA)](docs/ARCHITECTURE-ROADMAP-FA.md)
+- [Cache & Direct CDN Audit (FA)](docs/CACHE-CDN-AUDIT-FA.md)
+- [Unified L7 Ingress Guide (FA)](docs/L7-INGRESS-FA.md)
+
 ## License
 
 [PolyForm Perimeter License 1.0.1](LICENSE). Free to use and change, for

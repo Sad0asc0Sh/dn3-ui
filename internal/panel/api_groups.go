@@ -318,7 +318,25 @@ func (p *Panel) validateGroup(g *store.Group) error {
 			return fmt.Errorf("%s does not forward Layer 7", n.Name)
 		}
 		g.Ports, g.PoolIP = []store.Port{}, ""
+		g.L7IngressIPv4 = strings.TrimSpace(g.L7IngressIPv4)
+		if g.L7IngressIPv4 != "" {
+			a, err := netip.ParseAddr(g.L7IngressIPv4)
+			if err != nil || !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || netip.MustParsePrefix("100.64.0.0/10").Contains(a) || netip.MustParsePrefix("240.0.0.0/4").Contains(a) {
+				return errors.New("L7 ingress must be a public IPv4 address")
+			}
+			if !n.Local {
+				return errors.New("L7 ingress is currently supported only by this server")
+			}
+			if !config.LoadGeneral(p.DB).Whitelist {
+				return errors.New("enable the client whitelist before adding an L7 ingress")
+			}
+			if p.Engine == nil || !p.Engine.ProxyIngressReady(a) {
+				return errors.New("configure the local trusted PROXY v2 ingress listeners first")
+			}
+			g.L7IngressIPv4 = a.String()
+		}
 	case "L4":
+		g.L7IngressIPv4 = ""
 		c, err := p.check(g)
 		if err != nil {
 			return err
@@ -350,11 +368,15 @@ func (w *webServer) getGroup(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
-	var g store.Group
-	if err := readJSON(r, &g); err != nil {
+	var input struct {
+		store.Group
+		Ingress *string `json:"l7_ingress_ipv4"`
+	}
+	if err := readJSON(r, &input); err != nil {
 		writeErr(rw, 400, err.Error())
 		return
 	}
+	g := input.Group
 	id := pathID(r)
 	g.ID = id
 	var before *store.Group
@@ -365,6 +387,10 @@ func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g.Position, g.Created = before.Position, before.Created
+		g.L7IngressIPv4 = before.L7IngressIPv4
+	}
+	if input.Ingress != nil {
+		g.L7IngressIPv4 = *input.Ingress
 	}
 	if err := w.p.validateGroup(&g); err != nil {
 		writeErr(rw, 400, err.Error())
@@ -426,6 +452,9 @@ func groupDiff(a, b *store.Group) string {
 	}
 	if a.PoolIP != b.PoolIP && b.PoolIP != "" {
 		parts = append(parts, "pool IP "+b.PoolIP)
+	}
+	if a.L7IngressIPv4 != b.L7IngressIPv4 {
+		parts = append(parts, "L7 ingress "+b.L7IngressIPv4)
 	}
 	if a.Enabled != b.Enabled {
 		if b.Enabled {

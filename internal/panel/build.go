@@ -91,6 +91,9 @@ func (p *Panel) Rebuild() {
 			continue
 		}
 		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID}
+		if g.Layer == "L7" && g.L7IngressIPv4 != "" {
+			r.L7IngressIPv4, _ = netip.ParseAddr(g.L7IngressIPv4)
+		}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
@@ -148,7 +151,7 @@ func (p *Panel) Rebuild() {
 			if g.NodeID != n.ID || !g.Enabled {
 				continue
 			}
-			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports})
+			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, L7IngressIPv4: g.L7IngressIPv4})
 		}
 		if n.Local {
 			if err := p.Engine.Apply(cfg); err != nil {

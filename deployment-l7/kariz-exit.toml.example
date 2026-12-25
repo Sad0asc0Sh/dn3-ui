@@ -1,0 +1,14 @@
+role = "exit"
+mode = "reverse"
+profile = "balanced"
+[tunnel]
+transport = "tcpmux"
+remote = "INGRESS_IPV4:31800"
+token = "REPLACE_WITH_SAME_KARIZ_TOKEN"
+pool = 2
+encryption = "auto"
+[tunnel.mux]
+connections = 2
+max_streams = 96
+[log]
+level = "info"

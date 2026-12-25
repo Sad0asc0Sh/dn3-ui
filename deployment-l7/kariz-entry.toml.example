@@ -1,0 +1,29 @@
+# Dedicated-IP ingress example (NO HAProxy in front): Kariz generates PROXY v2.
+# WARNING: On shared-IP Iran with HAProxy (87.107.128.233), HAProxy already emits PROXY v2,
+# so remove/disable proxy_protocol here to avoid double headers. See docs/L7-INGRESS-FA.md.
+role = "entry"
+mode = "reverse"
+profile = "balanced"
+[tunnel]
+transport = "tcpmux"
+listen = "INGRESS_IPV4:31800"
+token = "REPLACE_WITH_SAME_KARIZ_TOKEN"
+pool = 2
+encryption = "auto"
+[tunnel.mux]
+connections = 2
+max_streams = 96
+[[forward]]
+listen = "INGRESS_IPV4:18443"
+target = "127.0.0.1:19443"
+protocol = "tcp"
+proxy_protocol = "v2"
+[[forward]]
+listen = "INGRESS_IPV4:18480"
+target = "127.0.0.1:19480"
+protocol = "tcp"
+proxy_protocol = "v2"
+[tuning]
+max_conns_per_ip = 96
+[log]
+level = "info"

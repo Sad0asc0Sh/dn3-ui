@@ -18,11 +18,12 @@ type Target struct {
 
 // GroupRule is a compiled DNS group.
 type GroupRule struct {
-	ID     int64
-	Name   string
-	Layer  int // logs.L7 or logs.L4
-	NodeID int64
-	Pool   netip.Addr
+	ID            int64
+	Name          string
+	Layer         int // logs.L7 or logs.L4
+	NodeID        int64
+	Pool          netip.Addr
+	L7IngressIPv4 netip.Addr
 }
 
 // ClientRule is a compiled whitelist client.

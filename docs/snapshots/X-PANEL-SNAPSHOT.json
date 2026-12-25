@@ -1,0 +1,33 @@
+{
+  "name": "X Twitter via Iran",
+  "id": 8,
+  "enabled": true,
+  "layer": "L7",
+  "node_id": 1,
+  "l7_ingress_ipv4": "87.107.128.233",
+  "domains": [
+    "x.com",
+    "www.x.com",
+    "twitter.com",
+    "api.x.com",
+    "api.twitter.com",
+    "abs.twimg.com",
+    "pbs.twimg.com",
+    "video.twimg.com",
+    "t.co",
+    "upload.twitter.com",
+    "ton.twitter.com",
+    "cdn.syndication.twimg.com",
+    "ton.twimg.com",
+    "chat-ws.x.com",
+    "probe.twitter.com",
+    "prod-fastly-a.video.pscp.tv"
+  ],
+  "status": "permanent_active_authorized_customers",
+  "date": "2026-12-24",
+  "expires_utc": null,
+  "activated_utc": "2026-12-24T13:06:34Z",
+  "whitelist_required": true,
+  "haproxy_total_rules": 196,
+  "tls_post_rollout_verified": 7
+}

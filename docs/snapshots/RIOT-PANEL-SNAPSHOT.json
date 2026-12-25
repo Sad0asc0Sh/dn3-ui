@@ -1,0 +1,71 @@
+{
+  "captured_at_utc": "2026-12-24T21:13:42.8372377Z",
+  "status": "permanent_launcher_cdn_user_confirmed",
+  "notes": "Group 6/7 retained; group 11 permanent after user confirmed launcher background video loads correctly. PAS 404 is a distinct unresolved issue. valorant.secure.dyn.riotcdn.net moved from direct_verified to Group 11 (L7 Germany) upon permanent activation.",
+  "groups": [
+    {
+      "id": 6,
+      "name": "Riot Auth",
+      "enabled": true,
+      "layer": "L7",
+      "node_id": 1,
+      "domains": [
+        "auth.riotgames.com",
+        "riot-geo.pas.si.riotgames.com"
+      ],
+      "geosite": [],
+      "ports": [],
+      "l7_ingress_ipv4": ""
+    },
+    {
+      "id": 7,
+      "name": "Riot Friends",
+      "enabled": true,
+      "layer": "L4",
+      "node_id": 2,
+      "pool_ip": "144.31.139.228",
+      "pool_auto": true,
+      "domains": [
+        "euw1.chat.si.riotgames.com"
+      ],
+      "geosite": [],
+      "ports": [
+        {
+          "proto": "tcp",
+          "from": 5223
+        }
+      ],
+      "l7_ingress_ipv4": ""
+    },
+    {
+      "id": 11,
+      "name": "Riot Launcher CDN",
+      "enabled": true,
+      "layer": "L7",
+      "node_id": 1,
+      "domains": [
+        "valorant.secure.dyn.riotcdn.net"
+      ],
+      "geosite": [],
+      "ports": [],
+      "l7_ingress_ipv4": ""
+    }
+  ],
+  "direct_verified": [
+    "recovery.riotgames.com",
+    "lolstatic-a.akamaihd.net",
+    "cmp.osano.com",
+    "riot-client.secure.dyn.riotcdn.net"
+  ],
+  "pending": [
+    "VALORANT PAS HTTP 404",
+    "gameplay RTT/jitter/loss",
+    "download throughput"
+  ],
+  "verified": {
+    "launcher": "user confirmed",
+    "chat": "client log CONNECTED",
+    "recovery": "browser rendered recovery options following hard refresh",
+    "launcher_background_video": "User confirmed improved; direct Germany HEAD 3/3 HTTP 200; no scheduled expiry."
+  }
+}

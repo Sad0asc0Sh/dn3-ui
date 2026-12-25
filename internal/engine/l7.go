@@ -21,14 +21,17 @@ import (
 func (e *Engine) setL7(on bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if on && len(e.l7ln) > 0 {
-		return nil
-	}
 	if !on {
 		for _, ln := range e.l7ln {
 			ln.Close()
 		}
 		e.l7ln = nil
+		for i, ln := range e.l7ProxyLn {
+			if ln != nil {
+				ln.Close()
+				e.l7ProxyLn[i] = nil
+			}
+		}
 		return nil
 	}
 	lc := net.ListenConfig{Control: func(network, address string, c syscall.RawConn) error {
@@ -37,20 +40,43 @@ func (e *Engine) setL7(on bool) error {
 		return err
 	}}
 	var errs []error
-	for i, port := range e.l7Ports {
-		ln, err := lc.Listen(context.Background(), "tcp", ":"+strconv.Itoa(port))
-		if err != nil {
-			errs = append(errs, fmt.Errorf("layer 7 port %d: %w", port, err))
+	if len(e.l7ln) == 0 {
+		for i, port := range e.l7Ports {
+			ln, err := lc.Listen(context.Background(), "tcp", ":"+strconv.Itoa(port))
+			if err != nil {
+				errs = append(errs, fmt.Errorf("layer 7 port %d: %w", port, err))
+				continue
+			}
+			e.l7ln = append(e.l7ln, ln)
+			tlsPort := i == 0
+			go e.accept(ln, tlsPort, false)
+		}
+	}
+	for i, raw := range e.l7ProxyPorts {
+		if raw == "" || e.l7ProxyLn[i] != nil {
 			continue
 		}
-		e.l7ln = append(e.l7ln, ln)
-		tlsPort := i == 0
-		go e.accept(ln, tlsPort)
+		if !validIngressIPv4(e.l7ProxyIngress) {
+			errs = append(errs, errors.New("DNS_UI_L7_PROXY_INGRESS_IPV4 must be a public IPv4 address"))
+			continue
+		}
+		port, err := strconv.Atoi(raw)
+		if err != nil || port < 1024 || port > 65535 {
+			errs = append(errs, fmt.Errorf("invalid loopback PROXY v2 port %q", raw))
+			continue
+		}
+		ln, err := lc.Listen(context.Background(), "tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("L7 loopback PROXY v2: %w", err))
+			continue
+		}
+		e.l7ProxyLn[i] = ln
+		go e.accept(ln, i == 0, true)
 	}
 	return errors.Join(errs...)
 }
 
-func (e *Engine) accept(ln net.Listener, tlsPort bool) {
+func (e *Engine) accept(ln net.Listener, tlsPort, proxied bool) {
 	wait := 5 * time.Millisecond
 	for {
 		c, err := ln.Accept()
@@ -66,7 +92,7 @@ func (e *Engine) accept(ln net.Listener, tlsPort bool) {
 			continue
 		}
 		wait = 5 * time.Millisecond
-		go e.handle(c, tlsPort)
+		go e.handle(c, tlsPort, proxied)
 	}
 }
 
@@ -78,10 +104,24 @@ func addrOf(a net.Addr) netip.Addr {
 	return netip.Addr{}
 }
 
-func (e *Engine) handle(c net.Conn, tlsPort bool) {
+func (e *Engine) handle(c net.Conn, tlsPort, proxied bool) {
 	defer c.Close()
 	start := time.Now()
 	client := addrOf(c.RemoteAddr())
+	var ingress netip.Addr
+	if proxied {
+		if !client.IsLoopback() {
+			return
+		}
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		var err error
+		client, _, err = readProxyV2(c)
+		ingress = e.l7ProxyIngress
+		c.SetReadDeadline(time.Time{})
+		if err != nil {
+			return
+		}
+	}
 	port := 443
 	if !tlsPort {
 		port = 80
@@ -112,7 +152,7 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	ev.Dest = name
 
 	// HTTP-01 challenges for the panel's own certificate
-	if !tlsPort && e.acme != nil {
+	if !proxied && !tlsPort && e.acme != nil {
 		if body, ok := e.acme(name, path); ok {
 			fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(body))
 			c.Write(body)
@@ -127,6 +167,9 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	allowed := gid != 0 && ok && cl.allows(gid)
 	if cfg.trusted[client] {
 		allowed = true // the panel itself, for example Telegram through this node
+	}
+	if proxied {
+		allowed = proxyClientAllowed(cfg, client, gid, ingress)
 	}
 	if !allowed {
 		finish("refused")
@@ -171,13 +214,13 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		n := e.pipe(up, c, b, client, true)
+		n := e.pipe(up, c, b, client, true, gid, ingress, proxied)
 		ev.Up += n
 		if t, ok := up.(*net.TCPConn); ok {
 			t.CloseWrite()
 		}
 	}()
-	ev.Down = e.pipe(c, up, b, client, false)
+	ev.Down = e.pipe(c, up, b, client, false, gid, ingress, proxied)
 	if t, ok := c.(*net.TCPConn); ok {
 		t.CloseWrite()
 	}
@@ -196,7 +239,7 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 }
 
 // pipe copies src to dst, counting bytes (and slowing down when the client is throttled).
-func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream bool) int64 {
+func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream bool, gid int64, ingress netip.Addr, proxied bool) int64 {
 	buf := make([]byte, 32*1024)
 	var total int64
 	ip := client.String()
@@ -204,6 +247,17 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 		src.SetReadDeadline(time.Now().Add(10 * time.Minute))
 		n, err := src.Read(buf)
 		if n > 0 {
+			if proxied {
+				cfg := e.cfg.Load()
+				if !proxyClientAllowed(cfg, client, gid, ingress) {
+					return total
+				}
+				b = nil
+				if bps := cfg.rate(client); bps > 0 {
+					v, _ := e.buckets.LoadOrStore(client, newBucket(bps))
+					b = v.(*bucket)
+				}
+			}
 			if b != nil {
 				b.wait(n)
 			}

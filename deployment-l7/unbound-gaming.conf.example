@@ -1,0 +1,26 @@
+# Optional loopback-only Unbound forwarding cache for DNSUI.
+# Tested 2026-12-23 with Unbound 1.26.3. Do not replace public DNSUI listeners.
+server:
+    interface: 127.0.0.1
+    port: 15353
+    access-control: 127.0.0.0/8 allow
+    do-ip4: yes
+    do-ip6: no
+    do-udp: yes
+    do-tcp: yes
+    num-threads: 1
+    msg-cache-size: 4m
+    rrset-cache-size: 8m
+    cache-min-ttl: 0
+    prefetch: yes
+    prefetch-key: yes
+    serve-expired: no
+    trust-anchor-file: "/usr/share/dns/root.key"
+    tls-cert-bundle: "/etc/ssl/certs/ca-certificates.crt"
+    hide-identity: yes
+    hide-version: yes
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 1.1.1.1@853#cloudflare-dns.com
+    forward-addr: 8.8.8.8@853#dns.google

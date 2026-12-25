@@ -1,0 +1,16 @@
+table inet dnsui_l7_ingress {
+  set test4 { type ipv4_addr; elements = { IP_TEST }; }
+  chain pre {
+    type nat hook prerouting priority -105; policy accept;
+    ip saddr @test4 ip daddr INGRESS_IPV4 tcp dport 443 dnat to INGRESS_IPV4:18443
+    ip saddr @test4 ip daddr INGRESS_IPV4 tcp dport 80 dnat to INGRESS_IPV4:18480
+  }
+  chain guard {
+    type filter hook input priority -110; policy accept;
+    ip saddr 144.31.139.228 ip daddr INGRESS_IPV4 tcp dport 31800 return
+    ip daddr INGRESS_IPV4 tcp dport 31800 drop
+    ip saddr @test4 ip daddr INGRESS_IPV4 ct status dnat tcp dport {18443,18480} return
+    ip daddr INGRESS_IPV4 tcp dport {18443,18480} drop
+    ip daddr INGRESS_IPV4 tcp dport {80,443} drop
+  }
+}

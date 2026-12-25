@@ -1,0 +1,65 @@
+{
+  "checked_utc": "2026-12-25T07:45:00Z",
+  "status": "direct_download_verified_signin_pending_pilots_disabled",
+  "whitelist": true,
+  "groups": [
+    {
+      "id": 12,
+      "name": "Microsoft Store - Germany Pilot",
+      "enabled": false,
+      "layer": "L7",
+      "node_id": 1,
+      "l7_ingress_ipv4": "",
+      "domains": [
+        "displaycatalog.mp.microsoft.com",
+        "storeedgefd.dsx.mp.microsoft.com",
+        "storesdk.dsx.mp.microsoft.com",
+        "store-images.s-microsoft.com",
+        "img-prod-cms-rt-microsoft-com.akamaized.net",
+        "cdn.storeedgefd.dsx.mp.microsoft.com",
+        "storeedge.microsoft.com"
+      ]
+    },
+    {
+      "id": 13,
+      "name": "Xbox Sign-in - Germany Pilot",
+      "enabled": false,
+      "layer": "L7",
+      "node_id": 1,
+      "l7_ingress_ipv4": "",
+      "domains": [
+        "sisu.xboxlive.com",
+        "title.mgt.xboxlive.com",
+        "user.auth.xboxlive.com",
+        "xsts.auth.xboxlive.com",
+        "login.live.com"
+      ]
+    }
+  ],
+  "download": {
+    "policy": "direct_origin_dns_no_proxy",
+    "observed_domains": [
+      "tlu.dl.delivery.mp.microsoft.com",
+      "1d.tlu.dl.delivery.mp.microsoft.com",
+      "assets1.xboxlive.com",
+      "assets-srvs.xboxlive.com"
+    ],
+    "observed_receive_mbps": [
+      53.5,
+      58.6,
+      62,
+      65.54
+    ],
+    "wifi_link_mbps": 144.4,
+    "verified_active": true,
+    "cdn_override": false
+  },
+  "signin": {
+    "verified_transport": true,
+    "game_login_verified": false,
+    "previous_errors": [
+      "Sorry, this game or app isn't available in your country.",
+      "You're not connected to the Internet"
+    ]
+  }
+}

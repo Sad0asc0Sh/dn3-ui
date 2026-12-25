@@ -3,7 +3,7 @@ import { $, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal,
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
   id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; layer: string;
-  node_id: number; pool_ip: string; pool_auto: boolean; ports: Port[]; queries_24h: number;
+  node_id: number; l7_ingress_ipv4?: string; pool_ip: string; pool_auto: boolean; ports: Port[]; queries_24h: number;
 }
 interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; pool: string[]; cc: string; joined: boolean }
 interface Clash { row: number; mine: Port; theirs: Port; group: string; pool: string }
@@ -22,6 +22,7 @@ start(async () => {
     const n = nodeOf(g.node_id);
     let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? (n.local ? 'This server' : n.name) : '?') + '</span>';
     if (g.layer === 'L4') h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
+    if (g.layer === 'L7' && g.l7_ingress_ipv4) h += '<div class="fwd-sub">Ingress: <b>' + esc(g.l7_ingress_ipv4) + '</b></div>';
     return h;
   }
   function chipsHtml(g: Group): string {
@@ -85,7 +86,7 @@ start(async () => {
   function drawLayer() {
     $('f-layer').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-v') === layer));
     $('i-l7').hidden = layer !== 'L7'; $('i-l4').hidden = layer !== 'L4';
-    $('r-ports').hidden = layer !== 'L4'; $('r-pool').hidden = layer !== 'L4';
+    $('r-ingress').hidden = layer !== 'L7'; $('r-ports').hidden = layer !== 'L4'; $('r-pool').hidden = layer !== 'L4';
     const cur = +sel('f-fwd').value;
     const usable = (n: Node) => n.enabled && (layer === 'L7' ? n.l7 : n.l4 && n.pool.length > 0);
     sel('f-fwd').innerHTML = nodes.map(n => {
@@ -174,6 +175,7 @@ start(async () => {
     doms = g ? g.domains.slice() : []; geo = g ? g.geosite.slice() : [];
     ports = g && g.ports.length ? g.ports.map(r => ({ proto: r.proto, from: r.from, to: r.to || '' })) : [{ proto: 'udp', from: '', to: '' }];
     layer = g ? g.layer : 'L7';
+    $<HTMLInputElement>('f-ingress').value = g?.l7_ingress_ipv4 || '';
     poolPick = g && g.layer === 'L4' && !g.pool_auto && g.pool_ip ? g.pool_ip : 'auto';
     $<HTMLInputElement>('f-geo-q').value = ''; $<HTMLInputElement>('f-dom-q').value = '';
     sel('f-fwd').innerHTML = g ? '<option value="' + g.node_id + '"></option>' : '';
@@ -185,7 +187,7 @@ start(async () => {
     const pend = $<HTMLInputElement>('f-dom-q'); if (pend.value.trim()) pend.dispatchEvent(new Event('blur'));
     const body = {
       name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, layer,
-      node_id: +sel('f-fwd').value, pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
+      node_id: +sel('f-fwd').value, l7_ingress_ipv4: layer === 'L7' ? $<HTMLInputElement>('f-ingress').value.trim() : '', pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
       ports: layer === 'L4' ? ports.filter(portOk).map(p => ({ proto: p.proto, from: +p.from, to: +(p.to || 0) })) : [],
     };
     try {

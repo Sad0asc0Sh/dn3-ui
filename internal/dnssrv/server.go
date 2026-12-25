@@ -445,6 +445,9 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 			}
 		} else {
 			ip = t.Addr4
+			if g.L7IngressIPv4.IsValid() {
+				ip = g.L7IngressIPv4
+			}
 		}
 		if ip.IsValid() && ip.Is4() {
 			hdr.Rrtype = dns.TypeA
@@ -453,7 +456,7 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 		}
 	case dns.TypeAAAA:
 		// Layer 4 pools are IPv4; a missing AAAA makes clients use IPv4.
-		if g.Layer == logs.L7 && t.Addr6.IsValid() {
+		if g.Layer == logs.L7 && !g.L7IngressIPv4.IsValid() && t.Addr6.IsValid() {
 			hdr.Rrtype = dns.TypeAAAA
 			m.Answer = append(m.Answer, &dns.AAAA{Hdr: hdr, AAAA: t.Addr6.AsSlice()})
 			e.Answer = t.Addr6.String()

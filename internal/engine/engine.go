@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,13 +24,14 @@ import (
 
 // GroupConf is a DNS group forwarded through this engine.
 type GroupConf struct {
-	ID      int64        `json:"id"`
-	Name    string       `json:"name"`
-	Layer   string       `json:"layer"`
-	Domains []string     `json:"domains"`
-	Geosite []string     `json:"geosite"`
-	Pool    string       `json:"pool,omitempty"`
-	Ports   []store.Port `json:"ports,omitempty"`
+	ID            int64        `json:"id"`
+	Name          string       `json:"name"`
+	Layer         string       `json:"layer"`
+	Domains       []string     `json:"domains"`
+	Geosite       []string     `json:"geosite"`
+	Pool          string       `json:"pool,omitempty"`
+	L7IngressIPv4 string       `json:"l7_ingress_ipv4,omitempty"`
+	Ports         []store.Port `json:"ports,omitempty"`
 }
 
 // ClientConf is a whitelist client as the engine sees it.
@@ -99,7 +101,10 @@ type Engine struct {
 		l7up, l7down, l7conns atomic.Int64
 		open                  atomic.Int64
 	}
-	l7Ports [2]int
+	l7Ports        [2]int
+	l7ProxyPorts   [2]string
+	l7ProxyIngress netip.Addr
+	l7ProxyLn      [2]net.Listener
 }
 
 type compiled struct {
@@ -132,6 +137,8 @@ type Options struct {
 func New(o Options) *Engine {
 	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, usage: map[string]int64{}}
 	e.l7Ports = [2]int{443, 80}
+	e.l7ProxyPorts = [2]string{os.Getenv("DNS_UI_L7_PROXY_HTTPS_PORT"), os.Getenv("DNS_UI_L7_PROXY_HTTP_PORT")}
+	e.l7ProxyIngress, _ = netip.ParseAddr(os.Getenv("DNS_UI_L7_PROXY_INGRESS_IPV4"))
 	if o.HTTPSPort > 0 {
 		e.l7Ports[0] = o.HTTPSPort
 	}
