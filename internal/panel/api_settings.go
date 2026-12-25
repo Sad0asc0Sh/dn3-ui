@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -649,15 +648,6 @@ func (w *webServer) totpSetup(rw http.ResponseWriter, r *http.Request) {
 	}
 	s := totp.NewSecret()
 	writeJSON(rw, map[string]string{"secret": s, "url": totp.URL(s, a.Username)})
-}
-
-// diskFree returns free and total bytes of the filesystem holding path.
-func diskFree(path string) (free, total uint64) {
-	var st syscall.Statfs_t
-	if syscall.Statfs(path, &st) != nil {
-		return 0, 0
-	}
-	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize)
 }
 
 func fileSize(path string) int64 {

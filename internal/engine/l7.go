@@ -9,10 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 )
@@ -34,11 +31,7 @@ func (e *Engine) setL7(on bool) error {
 		}
 		return nil
 	}
-	lc := net.ListenConfig{Control: func(network, address string, c syscall.RawConn) error {
-		var err error
-		c.Control(func(fd uintptr) { err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1) })
-		return err
-	}}
+	lc := net.ListenConfig{Control: reuseAddr}
 	var errs []error
 	if len(e.l7ln) == 0 {
 		for i, port := range e.l7Ports {

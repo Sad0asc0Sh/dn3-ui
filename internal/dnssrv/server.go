@@ -17,11 +17,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
-	"golang.org/x/sys/unix"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
@@ -164,7 +162,7 @@ func (s *Server) listenAll(proto, ip string, port int) ([]*dns.Server, error) {
 	if err == nil {
 		return []*dns.Server{srv}, nil
 	}
-	if !(ip == "" || ip == "0.0.0.0" || ip == "::") || !errors.Is(err, syscall.EADDRINUSE) {
+	if !(ip == "" || ip == "0.0.0.0" || ip == "::") || !isAddrInUse(err) {
 		return nil, err
 	}
 	var out []*dns.Server
@@ -200,15 +198,6 @@ func localAddrs() []netip.Addr {
 		}
 	}
 	return out
-}
-
-// reuse lets the listener share port 53 with systemd-resolved's stub on 127.0.0.53.
-func reuse(network, address string, c syscall.RawConn) error {
-	var err error
-	c.Control(func(fd uintptr) {
-		err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-	})
-	return err
 }
 
 func (s *Server) listen(proto, addr string) (*dns.Server, error) {
