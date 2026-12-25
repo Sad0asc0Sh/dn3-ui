@@ -207,7 +207,7 @@ func (r *Registry) IngestSample(s ProbeSample, ip netip.Addr, p Profile) HealthE
 	prev := r.health[k]
 
 	// Determine raw pass/fail from real transfer quality (connect + throughput + stall%).
-	sampleOK := s.ConnectOK && s.StallPct <= p.MaxStallPct && (s.SampleBytes == 0 || s.ThroughputMbps >= p.MinThroughputMbps)
+	sampleOK := s.ConnectOK && s.HTTPStatus == 206 && s.RangeVerified && s.ErrReason == "" && s.SampleBytes >= 64*1024 && s.SampleBytes == s.RequestedBytes && s.TransferMS > 0 && s.StallPct <= p.MaxStallPct && s.ThroughputMbps >= p.MinThroughputMbps
 
 	var consecOK, consecFail int
 	tp := s.ThroughputMbps
@@ -241,7 +241,7 @@ func (r *Registry) IngestSample(s ProbeSample, ip netip.Addr, p Profile) HealthE
 	// marks UNHEALTHY; degraded metrics require hysteresis or recovery confirmation.
 	var state HealthState
 	switch {
-	case !s.ConnectOK:
+	case !s.ConnectOK || (s.RangeVerified && s.ErrReason != ""):
 		state = HealthUnhealthy
 	case s.StallPct > p.MaxStallPct*2 || (s.SampleBytes > 0 && s.ThroughputMbps < p.MinThroughputMbps/4):
 		state = HealthUnhealthy

@@ -104,8 +104,8 @@ func TestXboxPilotAvoidsBadIPUsesOnlyLegitimateRRsetAndRespectsShadow(t *testing
 	// strict provenance MUST NEVER select 198.51.100.99!
 	for _, s := range []ProbeSample{
 		{NetworkProfile: "pilot-ir", Vantage: "client-ir-isp", Domain: "assets1.xboxlive.com", IP: "92.223.97.79", Port: 80, Proto: "http", ConnectOK: false, StallPct: 100, ErrReason: "timeout"},
-		{NetworkProfile: "pilot-ir", Vantage: "client-ir-isp", Domain: "assets1.xboxlive.com", IP: "20.112.52.29", Port: 80, Proto: "http", ConnectOK: true, ConnectMS: 104, ThroughputMbps: 58.5, StallPct: 0, SampleBytes: 524288},
-		{NetworkProfile: "pilot-ir", Vantage: "client-ir-isp", Domain: "assets1.xboxlive.com", IP: "198.51.100.99", Port: 80, Proto: "http", ConnectOK: true, ConnectMS: 10, ThroughputMbps: 500.0, StallPct: 0, SampleBytes: 524288},
+		{NetworkProfile: "pilot-ir", Vantage: "client-ir-isp", Domain: "assets1.xboxlive.com", IP: "20.112.52.29", Port: 80, Proto: "http", ConnectOK: true, ConnectMS: 104, ThroughputMbps: 58.5, StallPct: 0, SampleBytes: 524288, HTTPStatus: 206, RangeVerified: true, RequestedBytes: 524288, TransferMS: 100},
+		{NetworkProfile: "pilot-ir", Vantage: "client-ir-isp", Domain: "assets1.xboxlive.com", IP: "198.51.100.99", Port: 80, Proto: "http", ConnectOK: true, ConnectMS: 10, ThroughputMbps: 500.0, StallPct: 0, SampleBytes: 524288, HTTPStatus: 206, RangeVerified: true, RequestedBytes: 524288, TransferMS: 100},
 	} {
 		if _, err := sel.IngestProbe(s); err != nil {
 			t.Fatalf("ingest %s: %v", s.IP, err)
@@ -184,7 +184,7 @@ func TestDNSSECSignedAnswerNeverMutatedAndEvidenceExpiryFallback(t *testing.T) {
 	// Seed RRset and health evidence for signed.xboxlive.com.
 	sel.reg.ObserveRRset("signed.xboxlive.com", dns.TypeA, []netip.Addr{netip.MustParseAddr("20.112.52.29")}, 60)
 	_, _ = sel.IngestProbe(ProbeSample{NetworkProfile: "pilot-ir", Vantage: "client-ir", Domain: "signed.xboxlive.com", IP: "92.223.97.79", Port: 80, Proto: "http", ConnectOK: false})
-	_, _ = sel.IngestProbe(ProbeSample{NetworkProfile: "pilot-ir", Vantage: "client-ir", Domain: "signed.xboxlive.com", IP: "20.112.52.29", Port: 80, Proto: "http", ConnectOK: true, ThroughputMbps: 60, SampleBytes: 500000})
+	_, _ = sel.IngestProbe(ProbeSample{NetworkProfile: "pilot-ir", Vantage: "client-ir", Domain: "signed.xboxlive.com", IP: "20.112.52.29", Port: 80, Proto: "http", ConnectOK: true, ThroughputMbps: 60, SampleBytes: 500000, HTTPStatus: 206, RangeVerified: true, RequestedBytes: 500000, TransferMS: 100})
 
 	// DNSSEC-signed answer MUST pass through completely intact.
 	qSigned := new(dns.Msg)

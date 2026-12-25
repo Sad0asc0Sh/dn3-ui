@@ -99,6 +99,7 @@ func DefaultConfig() Config {
 					"tlu.dl.delivery.mp.microsoft.com",
 					"1d.tlu.dl.delivery.mp.microsoft.com",
 					"assets1.xboxlive.com",
+					"msedge.b.tlu.dl.delivery.mp.microsoft.com",
 				},
 				MaxTTL:            60,
 				EvidenceTTL:       600,
@@ -125,6 +126,10 @@ type ProbeSample struct {
 	ThroughputMbps float64 `json:"throughput_mbps"`
 	StallPct       float64 `json:"stall_pct"`
 	SampleBytes    int64   `json:"sample_bytes"`
+	HTTPStatus     int     `json:"http_status,omitempty"`
+	RangeVerified  bool    `json:"range_verified,omitempty"`
+	RequestedBytes int64   `json:"requested_bytes,omitempty"`
+	TransferMS     int64   `json:"transfer_ms,omitempty"`
 	ErrReason      string  `json:"err_reason,omitempty"`
 	ObservedAt     int64   `json:"observed_at,omitempty"` // unix seconds; 0 means now
 }
@@ -178,6 +183,22 @@ func (s *ProbeSample) Validate() (netip.Addr, error) {
 	}
 	if s.Proto != "http" && s.Proto != "https" {
 		return netip.Addr{}, errors.New("proto must be http or https")
+	}
+	// A TCP handshake or an HTTP error page is not evidence that an edge can
+	// serve game data. Old success reports without verified range metadata are
+	// intentionally rejected; genuine connection failures remain usable.
+	if s.ConnectOK {
+		if s.HTTPStatus != 206 || !s.RangeVerified || s.RequestedBytes < 64*1024 || s.RequestedBytes > 4*1024*1024 || s.TransferMS <= 0 || s.SampleBytes < 0 || s.SampleBytes > s.RequestedBytes {
+			return netip.Addr{}, errors.New("probe requires a verified HTTP 206 binary range and bounded sample")
+		}
+		if s.ErrReason == "" && (s.SampleBytes != s.RequestedBytes || s.ThroughputMbps <= 0) {
+			return netip.Addr{}, errors.New("successful probe requires a complete nonempty transfer")
+		}
+		if s.ErrReason != "" && s.ErrReason != "timeout" && s.ErrReason != "reset" && s.ErrReason != "io_err" {
+			return netip.Addr{}, errors.New("invalid transfer failure evidence")
+		}
+	} else if s.SampleBytes != 0 || s.HTTPStatus != 0 || s.RangeVerified {
+		return netip.Addr{}, errors.New("invalid connection failure evidence")
 	}
 	if s.StallPct < 0 {
 		s.StallPct = 0
