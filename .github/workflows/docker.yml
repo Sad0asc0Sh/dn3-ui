@@ -1,5 +1,5 @@
 # Builds the Docker image of a release from its own files (checked against sha256sums.txt)
-# and pushes it to ghcr.io/sir-mmd/dns-ui as the release tag and latest.
+# and pushes it to ghcr.io/<owner>/<repo> as the release tag and latest.
 name: Docker image
 
 on:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, like v0.2.0
+        description: Release tag, like v0.3.0
         required: true
       latest:
         description: Also tag it latest
@@ -25,7 +25,6 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       LATEST: ${{ github.event_name == 'release' || inputs.latest }}
-      IMAGE: ghcr.io/sir-mmd/dns-ui
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,11 +37,12 @@ jobs:
           mkdir -p dist
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern 'dns-ui-linux-*' --pattern sha256sums.txt
-          (cd dist && sha256sum -c sha256sums.txt)
+          (cd dist && grep -E '([[:space:]]|\*)dns-ui-linux-' sha256sums.txt | sha256sum -c -)
 
       - name: Tags
         id: tags
         run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           tags="$IMAGE:$TAG"
           if [ "$LATEST" = true ]; then tags="$tags,$IMAGE:latest"; fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
