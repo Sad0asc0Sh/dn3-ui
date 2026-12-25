@@ -172,23 +172,33 @@ func (e *Engine) handle(c net.Conn, tlsPort, proxied bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	ips, err := e.res.Load().LookupIP(ctx, name, false)
 	cancel()
-	var dest netip.Addr
-	for _, ip := range ips {
-		if e.allowedDest(ip) {
-			dest = ip
-			break
-		}
-	}
-	if !dest.IsValid() {
+	if err != nil || len(ips) == 0 {
 		finish("failed")
 		return
 	}
-	up, err := net.DialTimeout("tcp", netip.AddrPortFrom(dest, uint16(port)).String(), 8*time.Second)
+	egressPath := fmt.Sprintf("node-%d:direct", cfg.cfg.NodeID)
+	if proxied && ingress.IsValid() {
+		egressPath = fmt.Sprintf("node-%d:ingress:%s", cfg.cfg.NodeID, ingress)
+	}
+	fcfg := DefaultL7FailoverConfig()
+	if cfg.cfg.L7Failover != nil {
+		fcfg = *cfg.cfg.L7Failover
+	}
+	dres, err := e.dialL7Candidates(context.Background(), ips, name, port, egressPath, fcfg)
 	if err != nil {
+		if e.log != nil {
+			e.log.Debug("l7 dial failed", "host", name, "port", port, "egress", egressPath, "attempts", dres.attempts, "dest_ip", dres.destIP, "reason", dres.reason)
+		}
 		finish("failed")
 		return
 	}
+	up := dres.conn
 	defer up.Close()
+	if dres.attempts > 1 && e.log != nil {
+		e.log.Info("l7 failover succeeded", "host", name, "port", port, "egress", egressPath, "attempts", dres.attempts, "dest_ip", dres.destIP)
+	}
+	// Pre-send-only invariant: once TCP connected and we write head (ClientHello / HTTP),
+	// NEVER replay head to another IP even if the write or subsequent read fails.
 	if _, err := up.Write(head); err != nil {
 		finish("failed")
 		return

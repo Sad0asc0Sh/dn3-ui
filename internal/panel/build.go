@@ -158,9 +158,20 @@ func (p *Panel) Rebuild() {
 			}
 		}
 	}
+	var l7f *engine.L7FailoverConfig
+	if s.dns.L7Failover != nil {
+		fc := engine.L7FailoverConfig{
+			Enabled:       s.dns.L7Failover.Enabled,
+			MaxAttempts:   s.dns.L7Failover.MaxAttempts,
+			DialTimeoutMS: s.dns.L7Failover.DialTimeoutMS,
+			TotalBudgetMS: s.dns.L7Failover.TotalBudgetMS,
+			CooldownSec:   s.dns.L7Failover.CooldownSec,
+		}.Normalize()
+		l7f = &fc
+	}
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
-			Whitelist: s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version}
+			Whitelist: s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, L7Failover: l7f, Geo: p.Geo.Get().Version}
 		if !n.Local {
 			cfg.Trusted = trusted
 		}

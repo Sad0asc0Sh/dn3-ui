@@ -43,12 +43,26 @@ type Listener struct {
 	Enabled bool   `json:"enabled"`
 }
 
+// L7Failover configures pre-send multi-IP dial failover on L7 forwarding engines.
+type L7Failover struct {
+	Enabled       bool `json:"enabled"`
+	MaxAttempts   int  `json:"max_attempts"`
+	DialTimeoutMS int  `json:"dial_timeout_ms"`
+	TotalBudgetMS int  `json:"total_budget_ms"`
+	CooldownSec   int  `json:"cooldown_sec"`
+}
+
+func DefaultL7Failover() L7Failover {
+	return L7Failover{Enabled: true, MaxAttempts: 3, DialTimeoutMS: 2000, TotalBudgetMS: 6000, CooldownSec: 30}
+}
+
 // DNS is Settings > DNS Server.
 type DNS struct {
 	Listeners   []Listener           `json:"listeners"`
 	Upstreams   []string             `json:"upstreams"`
 	Cache       bool                 `json:"cache"`
 	CachePolicy resolver.CachePolicy `json:"cache_policy,omitempty"`
+	L7Failover  *L7Failover          `json:"l7_failover,omitempty"`
 	Stopped     bool                 `json:"stopped"` // stopped from the panel, stays stopped across restarts
 	TTL         int                  `json:"ttl"`     // TTL of proxied answers, seconds
 }
@@ -115,9 +129,12 @@ func DefaultDNS() DNS {
 		Upstreams:   []string{"https://1.1.1.1/dns-query", "tls://8.8.8.8", "9.9.9.9"},
 		Cache:       true,
 		CachePolicy: resolver.DefaultCachePolicy(50000),
+		L7Failover:  ptrL7Failover(DefaultL7Failover()),
 		TTL:         60,
 	}
 }
+
+func ptrL7Failover(v L7Failover) *L7Failover { return &v }
 
 func DefaultGeo() Geo { return Geo{IntervalH: 24} }
 
@@ -163,6 +180,9 @@ func LoadDNS(db *store.DB) DNS {
 	v.CachePolicy = v.CachePolicy.Normalize()
 	if !v.Cache {
 		v.CachePolicy.Mode = resolver.ModeOff
+	}
+	if v.L7Failover == nil {
+		v.L7Failover = ptrL7Failover(DefaultL7Failover())
 	}
 	return v
 }

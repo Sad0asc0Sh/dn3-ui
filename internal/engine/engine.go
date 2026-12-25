@@ -60,8 +60,9 @@ type Config struct {
 	Whitelist bool         `json:"whitelist"`
 	Clients   []ClientConf `json:"clients"`
 	Throttle  []Throttle   `json:"throttle"`
-	Upstreams []string     `json:"upstreams"`
-	Reserved  []store.Port `json:"reserved,omitempty"`
+	Upstreams  []string          `json:"upstreams"`
+	L7Failover *L7FailoverConfig `json:"l7_failover,omitempty"`
+	Reserved   []store.Port      `json:"reserved,omitempty"`
 	Trusted   []string     `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
 	Geo       string       `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
 }
@@ -69,10 +70,12 @@ type Config struct {
 // Stats is a snapshot of counters since the last call (deltas) plus gauges.
 type Stats struct {
 	Minute  int64            `json:"minute"`
-	L7Up    int64            `json:"l7_up"`
-	L7Down  int64            `json:"l7_down"`
-	L7Conns int64            `json:"l7_conns"`
-	L4Up    int64            `json:"l4_up"`
+	L7Up        int64            `json:"l7_up"`
+	L7Down      int64            `json:"l7_down"`
+	L7Conns     int64            `json:"l7_conns"`
+	L7Failovers int64            `json:"l7_failovers,omitempty"`
+	L7DialFails int64            `json:"l7_dial_fails,omitempty"`
+	L4Up        int64            `json:"l4_up"`
 	L4Down  int64            `json:"l4_down"`
 	L4Conns int64            `json:"l4_conns"`
 	Open    int64            `json:"open"`
@@ -97,8 +100,12 @@ type Engine struct {
 	usageMu  sync.Mutex
 	usage    map[string]int64
 	buckets  sync.Map // client ip -> *bucket
+	l7Health *l7HealthTable
+	dialFn   func(ctx context.Context, network, addr string) (net.Conn, error) // test hook
 	counters struct {
 		l7up, l7down, l7conns atomic.Int64
+		l7failovers           atomic.Int64
+		l7dialFails           atomic.Int64
 		open                  atomic.Int64
 	}
 	l7Ports        [2]int
@@ -142,7 +149,7 @@ func engineCachePolicy() resolver.CachePolicy {
 
 // New creates an engine with nothing running.
 func New(o Options) *Engine {
-	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, usage: map[string]int64{}}
+	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, usage: map[string]int64{}, l7Health: newL7HealthTable()}
 	e.l7Ports = [2]int{443, 80}
 	e.l7ProxyPorts = [2]string{os.Getenv("DNS_UI_L7_PROXY_HTTPS_PORT"), os.Getenv("DNS_UI_L7_PROXY_HTTP_PORT")}
 	e.l7ProxyIngress, _ = netip.ParseAddr(os.Getenv("DNS_UI_L7_PROXY_INGRESS_IPV4"))
@@ -282,11 +289,13 @@ func (e *Engine) MapL4(ctx context.Context, groupID int64, client netip.Addr, na
 // Stats returns counters since the previous call.
 func (e *Engine) Stats() Stats {
 	s := Stats{
-		Minute:  time.Now().Unix() / 60 * 60,
-		L7Up:    e.counters.l7up.Swap(0),
-		L7Down:  e.counters.l7down.Swap(0),
-		L7Conns: e.counters.l7conns.Swap(0),
-		Open:    e.counters.open.Load(),
+		Minute:      time.Now().Unix() / 60 * 60,
+		L7Up:        e.counters.l7up.Swap(0),
+		L7Down:      e.counters.l7down.Swap(0),
+		L7Conns:     e.counters.l7conns.Swap(0),
+		L7Failovers: e.counters.l7failovers.Swap(0),
+		L7DialFails: e.counters.l7dialFails.Swap(0),
+		Open:        e.counters.open.Load(),
 	}
 	s.L4Up, s.L4Down, s.L4Conns = e.l4.counters()
 	s.L4Maps = e.l4.mappings()

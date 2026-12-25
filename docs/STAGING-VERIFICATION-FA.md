@@ -66,3 +66,31 @@
 - تغییر فوری `rollout_mode` پروفایل به `"shadow"` یا `"off"` از طریق `PUT /api/v1/settings/cdn` (باعث Flush خودکار پارتیشن `direct_cdn` و بازگشت آنی به DNS عادی بدون ری‌استارت می‌شود).
 - یا غیرفعال کردن فقط گروه `DIRECT_CDN` در پنل بدون اثر بر سایر گروه‌ها یا حذف فایل دانلود مشتری.
 
+---
+
+## مرحله ۳: L7 Failover (فقط پیش از ارسال داده)
+
+### ۱. تست‌های خودکار و بیلد
+- `go test -count=1 -v ./internal/engine/... ./internal/panel/... ./internal/config/... ./internal/cdn/... ./internal/resolver/... ./internal/dnssrv/... ./internal/store/...` — **PASS**
+  - `TestL7DialFailoverScopedHealthAndRollback`: عبور از IP خصوصی (حفظ فیلتر SSRF)، شکست Dial روی `104.16.120.50` و سوییچ موفق به `104.16.119.50` در تلاش دوم، انتخاب مستقیم IP سالم در اتصال بعدی، اثبات **نبود Blacklist سراسری IP** (تفکیک دقیق کلید سلامت `(host, port, egressPath, destIP)` برای Host/Port/Ingress متفاوت) و تایید Rollback به رفتار تک-IP (`Enabled=false`).
+  - `TestL7HandleFailoverBeforeSendAndNoPostWriteReplay`: آزمون end-to-end متد `Engine.handle` با سوکت واقعی TCP loopback — تایید انتقال بدون تغییر `ClientHello` به IP دوم هنگام شکست Dial، و اثبات **عدم Replay پس از برقراری TCP و ارسال `ClientHello`** (`ip1Conns=1, ip2Conns=0`).
+  - `TestProxyV2*`: سازگاری کامل با شنونده‌های `PROXY v2` ورودی ایران (`87.107.128.233`).
+- `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./... && go build ./...` — **PASS**.
+
+### ۲. سازگاری با سرویس‌های فعلی
+- برای هر دو مسیر **L7 مستقیم آلمان** (Riot Auth، Riot Launcher CDN، Microsoft Store/Xbox Sign-in) و **L7 ورودی ایران (`PROXY v2`)** (YouTube، X، Telegram Web، Instagram) با کلید `egressPath` جداگانه عمل می‌کند.
+- فیلد `l7_failover` در `engine.Config` و `settings.dns` کاملاً `omitempty` و سازگار با نودها و دیتابیس‌های قبلی است.
+
+### ۳. عملکرد (Performance)
+- جایگزینی انتظار ۸ ثانیه‌ای روی یک IP خراب با بودجه کنترل‌شده (`DialTimeoutMS=2000`, `MaxAttempts=3`, `TotalBudgetMS=6000`) و Cooldown نمایی (`30s -> 60s -> 120s`) تا اتصالات بعدی فوراً از IP سالم شروع شوند.
+- روی مسیر سالم اولیه، صفر میلی‌ثانیه سربار اضافی ایجاد می‌شود.
+
+### ۴. امنیت و حریم خصوصی
+- **قانون ایمنی نسخه ۱ (Pre-Send-Only):** هیچ بازپخش TLS یا HTTP پس از ارسال داده انجام نمی‌شود؛ هیچ MITM یا تغییر اعتبارسنجی TLS وجود ندارد.
+- **حفظ کامل فیلتر `allowedDest`:** IPهای خصوصی، Loopback، Link-Local، CGNAT و IPهای خود سرور پیش از Dial حذف می‌شوند.
+- **جداسازی کامل از Direct CDN:** جدول سلامت L7 منحصراً داخل موتور پروکسی است و هرگز با سلامت شبکه مشتری در Direct CDN ادغام نمی‌شود؛ در لاگ‌های فنی هیچ URL خصوصی یا Credential ثبت نمی‌گردد.
+
+### ۵. مسیر Rollback
+- بازگشت آنی بدون ری‌استارت به رفتار تک-IP سابق از طریق `PUT /api/v1/settings/dns` با `{"l7_failover": {"enabled": false}}` (فوراً به موتور محلی و نودها اعمال می‌شود).
+
+

@@ -253,6 +253,7 @@ func (w *webServer) routes() []route {
 				p("listeners", "body", "object[]", false, `every listener: {"proto": "udp", "tcp", "dot", "doh" or "doq", "ip": "0.0.0.0", "port": 53, "path": "/dns-query" (doh), "enabled": true}; doh port 0 is the panel port`),
 				p("upstreams", "body", "string[]", false, "like 9.9.9.9, tls://8.8.8.8 or https://1.1.1.1/dns-query"),
 				p("cache", "body", "boolean", false, ""), p("cache_policy", "body", "object", false, `Safe Cache Core settings: {"mode": "safe"|"legacy"|"off", "max_entries": 50000, "max_ttl": 3600, "neg_max_ttl": 60, "error_ttl": 5, "stale_enabled": false, "ecs_enabled": false}`),
+				p("l7_failover", "body", "object", false, `L7 pre-send dial failover: {"enabled": true, "max_attempts": 3, "dial_timeout_ms": 2000, "total_budget_ms": 6000, "cooldown_sec": 30}`),
 				p("ttl", "body", "integer", false, "TTL of forwarded answers in seconds (1 to 86400)"),
 			}, `{"upstreams": ["https://1.1.1.1/dns-query", "tls://8.8.8.8"], "cache": true, "ttl": 60}`),
 		section("geo", "Geo file settings", "", []param{p("interval_h", "body", "integer", false, "hours between update checks, 0 for never")}, `{"interval_h": 24}`),
