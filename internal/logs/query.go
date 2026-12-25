@@ -59,8 +59,6 @@ func layer(v string) (any, bool) {
 		return L7, true
 	case "L4":
 		return L4, true
-	case "DIRECT_CDN":
-		return DirectCDN, true
 	case "DIRECT":
 		return Direct, true
 	}
@@ -118,7 +116,7 @@ var dnsKind = kind{
 		"client": {col: "t.client_id", dict: "dict_client.ip", conv: str, show: showAny},
 		"qname":  {col: "t.domain_id", dict: "dict_domain.name", conv: lower, show: showAny},
 		"group":  {col: "t.group_id", conv: num, show: showAny},
-		"mode":   {col: "t.layer", conv: layer, show: showLayer},
+		"mode":   {col: "CASE WHEN t.layer IN (1,2) THEN t.layer ELSE 0 END", conv: layer, show: showLayer},
 		"node":   {col: "t.node_id", conv: num, show: showAny},
 		"type":   {col: "t.qtype", conv: qtype, show: showType},
 		"rcode":  {col: "t.rcode", conv: rcode, show: showRcode},
@@ -135,7 +133,7 @@ var connKind = kind{
 		"cc":     {col: "t.cc", conv: upper, show: showAny},
 		"client": {col: "t.client_id", dict: "dict_client.ip", conv: str, show: showAny},
 		"dest":   {col: "t.dest", conv: lower, show: showAny},
-		"layer":  {col: "t.layer", conv: layer, show: showLayer},
+		"layer":  {col: "CASE WHEN t.layer IN (1,2) THEN t.layer ELSE 0 END", conv: layer, show: showLayer},
 		"node":   {col: "t.node_id", conv: num, show: showAny},
 		"group":  {col: "t.group_id", conv: num, show: showAny},
 		"result": {col: "t.result", conv: lower, show: showAny},
@@ -496,7 +494,7 @@ func (l *Logs) SummaryOf(kindName string, f Filter, scan int) (Summary, error) {
 			s.N++
 			ccs[cc] = true
 			if k.prefix == "dns" {
-				if n, _ := a.(int64); n == L7 || n == L4 {
+				if n, _ := a.(int64); n != Direct {
 					s.Proxied++
 				}
 				ms = append(ms, int(b))

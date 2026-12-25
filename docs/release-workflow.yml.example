@@ -1,5 +1,5 @@
-# Builds and publishes GitHub Release binaries (dns-ui-linux-amd64, dns-ui-linux-arm64,
-# cdn-probe-linux-amd64, cdn-probe-windows-amd64.exe) + sha256sums.txt so DNS-UI panels
+# Builds and publishes GitHub Release binaries (dns-ui-linux-amd64, dns-ui-linux-arm64)
+# and sha256sums.txt so DNS-UI panels
 # can self-update directly via Settings > Update.
 name: Release
 
@@ -85,9 +85,7 @@ jobs:
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "dist/dns-ui-linux-${arch}" ./cmd/dns-ui
           done
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/cdn-probe-linux-amd64 ./cmd/cdn-probe
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/cdn-probe-windows-amd64.exe ./cmd/cdn-probe
-          (cd dist && sha256sum dns-ui-linux-amd64 dns-ui-linux-arm64 cdn-probe-linux-amd64 cdn-probe-windows-amd64.exe > sha256sums.txt)
+          (cd dist && sha256sum dns-ui-linux-amd64 dns-ui-linux-arm64 > sha256sums.txt)
           cat dist/sha256sums.txt
 
       - name: Publish GitHub Release
@@ -104,8 +102,8 @@ jobs:
             PRE_FLAG="--prerelease"
           fi
           printf '%s\n' \
-            "- Phase 1: Safe Cache Core (partitioned 32-shard LRU, RFC 2308 negative cache, RFC 9520 error cache, singleflight, DNSSEC preservation, ECS off by default, Serve-Stale disabled for CDN/sensitive, instant rollback)" \
-            "- Phase 2: Direct CDN (strict RRset provenance, client-network throughput/stall probe CLI, DNSSEC and AAAA/HTTPS preservation, off/shadow/active rollout, zero proxy downloads)" \
+            "- Phase 1: Safe Cache Core (partitioned 32-shard LRU, RFC 2308 negative cache, RFC 9520 error cache, singleflight, DNSSEC preservation, ECS off by default, Serve-Stale disabled by default and forbidden for sensitive paths, instant rollback)" \
+            "- v0.4.3: retired experimental Direct CDN selector, probe CLI and settings; legacy pilot groups migrate disabled, normal DNS and Layer 4/7 preserved" \
             "- Phase 3: L7 Failover (pre-send dial-only multi-IP failover, host/port/egress scoped health table, compatible with Germany direct and Iran PROXY v2 ingress)" \
             "- Phase 4: L4 Isolation (strict mode default, 2D nftables maps, active conntrack/TTL protection, routable pool check, read-only group overlap diagnostics)" \
             "- Self-updater pointed to ${GITHUB_REPOSITORY} with improved semver/suffix comparison and automated GitHub Release publishing." \

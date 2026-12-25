@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
 func TestRoutesAreDocumented(t *testing.T) {
@@ -85,5 +87,22 @@ func TestPanelCallsExist(t *testing.T) {
 	}
 	if n < 40 {
 		t.Errorf("only %d calls found in the web sources: the pattern no longer fits them", n)
+	}
+}
+
+// No retired selector API should be registered after the rollback.
+func TestRetiredCDNRoutesAbsent(t *testing.T) {
+	for _, rt := range (&webServer{}).routes() {
+		if strings.HasPrefix(rt.Path, "/cdn/") || rt.Path == "/settings/cdn" {
+			t.Fatalf("retired API still registered: %s %s", rt.Method, rt.Path)
+		}
+	}
+}
+
+func TestRetiredLayerRejected(t *testing.T) {
+	p := &Panel{}
+	err := p.validateGroup(&store.Group{Name: "old", Layer: "DIRECT_CDN"})
+	if err == nil || !strings.Contains(err.Error(), "Layer 7 or Layer 4") {
+		t.Fatalf("expected retired layer rejection, got %v", err)
 	}
 }

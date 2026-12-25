@@ -186,16 +186,16 @@ func TestDNSSECPreservationAndECSPrivacy(t *testing.T) {
 		m.AuthenticatedData = true
 		if o := q.IsEdns0(); o != nil && o.Do() {
 			m.Answer = append(m.Answer, &dns.RRSIG{
-				Hdr:        dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 120},
+				Hdr:         dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 120},
 				TypeCovered: dns.TypeA,
-				Algorithm:  13,
-				Labels:     2,
-				OrigTtl:    120,
-				Expiration: uint32(time.Now().Add(time.Hour).Unix()),
-				Inception:  uint32(time.Now().Add(-time.Hour).Unix()),
-				KeyTag:     12345,
-				SignerName: "example.",
-				Signature:  "AAAA",
+				Algorithm:   13,
+				Labels:      2,
+				OrigTtl:     120,
+				Expiration:  uint32(time.Now().Add(time.Hour).Unix()),
+				Inception:   uint32(time.Now().Add(-time.Hour).Unix()),
+				KeyTag:      12345,
+				SignerName:  "example.",
+				Signature:   "AAAA",
 			})
 		}
 		return m, nil
@@ -310,9 +310,9 @@ func TestUpstreamFailoverAndRFC9520ErrorCache(t *testing.T) {
 	}
 }
 
-func TestStaleForbiddenForCDNAndDefaultOff(t *testing.T) {
+func TestStaleForbiddenForSensitiveAndDefaultOff(t *testing.T) {
 	p := DefaultCachePolicy(1000)
-	p.StaleEnabled = true // even if opted in globally, PartDirectCDN and DisallowStale MUST forbid stale!
+	p.StaleEnabled = true // even if opted in globally, DisallowStale MUST forbid stale!
 	p.StaleMaxAge = 120
 	p.ErrorTTL = 0
 	r, err := NewWithPolicy([]string{"1.1.1.1"}, p, "panel-upstreams")
@@ -332,14 +332,14 @@ func TestStaleForbiddenForCDNAndDefaultOff(t *testing.T) {
 
 	q := new(dns.Msg)
 	q.SetQuestion("assets1.xboxlive.com.", dns.TypeA)
-	if _, err := r.ExchangeScoped(context.Background(), q, ExchangeOptions{Partition: PartDirectCDN, NetworkProfile: "pilot-xbox"}); err != nil {
+	if _, err := r.ExchangeScoped(context.Background(), q, ExchangeOptions{Partition: PartDirect, DisallowStale: true}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(15 * time.Second)
 	fail = true
-	res, err := r.ExchangeScoped(context.Background(), q, ExchangeOptions{Partition: PartDirectCDN, NetworkProfile: "pilot-xbox"})
+	res, err := r.ExchangeScoped(context.Background(), q, ExchangeOptions{Partition: PartDirect, DisallowStale: true})
 	if err == nil || res.State == StateStaleHit {
-		t.Fatalf("PartDirectCDN MUST NEVER serve stale bad IP! res=%+v err=%v", res, err)
+		t.Fatalf("Sensitive path MUST NEVER serve stale IP! res=%+v err=%v", res, err)
 	}
 }
 
@@ -400,12 +400,12 @@ func TestSingleflightCoalescingAndRebuildCachePreservation(t *testing.T) {
 	}
 
 	// Selective partition flush & instant ModeOff rollback.
-	if err := r.FlushCache("direct_cdn"); err != nil {
+	if err := r.FlushCache("engine"); err != nil {
 		t.Fatal(err)
 	}
 	res, err = r.ExchangeScoped(context.Background(), q, ExchangeOptions{Partition: PartDirect})
 	if err != nil || res.State != StateHit {
-		t.Fatalf("flushing direct_cdn should not wipe direct! state=%s", res.State)
+		t.Fatalf("flushing engine should not wipe direct! state=%s", res.State)
 	}
 	off := DefaultCachePolicy(1000)
 	off.Mode = ModeOff
@@ -440,4 +440,3 @@ func BenchmarkSafeCacheParallelHit(b *testing.B) {
 		}
 	})
 }
-

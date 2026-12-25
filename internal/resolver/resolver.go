@@ -101,7 +101,7 @@ type ExchangeOptions struct {
 	EgressPath     string    // defaults to resolver's configured egressPath
 	PolicyEpoch    uint64    // caller-controlled epoch
 	MaxTTLOverride uint32    // optional stricter ceiling only (never inflates upstream TTL)
-	DisallowStale  bool      // forbid stale serving (always enforced for direct_cdn/negative/error)
+	DisallowStale  bool      // forbid stale serving (always enforced for negative/error)
 	BypassCache    bool      // skip cache reads (still uses configured upstreams)
 }
 
@@ -130,13 +130,13 @@ type flightResult struct {
 
 // Resolver queries upstreams in order with failover, singleflight coalescing, and SafeCache.
 type Resolver struct {
-	state       atomic.Pointer[resolverState]
-	safe        *SafeCache
-	legacy      *Cache
-	flights     flightGroup[flightResult]
-	http        *http.Client
-	dialer      *net.Dialer
-	exchangeFn  func(context.Context, *Upstream, *dns.Msg) (*dns.Msg, error) // test hook
+	state      atomic.Pointer[resolverState]
+	safe       *SafeCache
+	legacy     *Cache
+	flights    flightGroup[flightResult]
+	http       *http.Client
+	dialer     *net.Dialer
+	exchangeFn func(context.Context, *Upstream, *dns.Msg) (*dns.Msg, error) // test hook
 }
 
 // New builds a resolver with Safe Cache Core enabled by default (cacheSize 0 disables cache).
@@ -260,7 +260,7 @@ func (r *Resolver) Upstreams() []string {
 	return out
 }
 
-// SafeCache exposes the partitioned cache for Direct CDN / admin flush / telemetry.
+// SafeCache exposes the partitioned cache for admin flush / telemetry.
 func (r *Resolver) SafeCache() *SafeCache { return r.safe }
 
 // CacheLen is the number of cached answers in the active cache mode.
@@ -296,7 +296,7 @@ func (r *Resolver) Stats() CacheStats {
 	return cs
 }
 
-// FlushCache clears either a single partition ("direct", "direct_cdn", "engine", "negative",
+// FlushCache clears either a single partition ("direct", "engine", "negative",
 // "error") or all partitions when partition is "" or "all".
 func (r *Resolver) FlushCache(partition string) error {
 	p := strings.ToLower(strings.TrimSpace(partition))
@@ -541,54 +541,6 @@ func stripECS(m *dns.Msg) {
 		}
 	}
 	o.Option = kept
-}
-
-// ProbeAlternateUpstreams queries configured healthy upstreams for additional legitimate RRset
-// answers of the exact question q (without sending client subnet data when ECSEnabled=false).
-// Used exclusively by Direct CDN when the primary upstream returned only known-unhealthy IPs.
-func (r *Resolver) ProbeAlternateUpstreams(ctx context.Context, q *dns.Msg) []*dns.Msg {
-	if q == nil || len(q.Question) != 1 {
-		return nil
-	}
-	st := r.state.Load()
-	if st == nil || len(st.ups) <= 1 {
-		return nil
-	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	outQ := q.Copy()
-	outQ.RecursionDesired = true
-	if outQ.IsEdns0() == nil {
-		outQ.SetEdns0(1232, false)
-	}
-	if !st.policy.ECSEnabled {
-		stripECS(outQ)
-	}
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	var replies []*dns.Msg
-	for _, u := range st.ups {
-		if u.down() {
-			continue
-		}
-		wg.Add(1)
-		go func(up *Upstream) {
-			defer wg.Done()
-			cq := outQ.Copy()
-			cq.Id = dns.Id()
-			m, err := r.callOne(pctx, up, cq)
-			if err != nil || m == nil || m.Truncated || m.Rcode != dns.RcodeSuccess || !responseMatchesQuestion(q, m) {
-				return
-			}
-			mu.Lock()
-			replies = append(replies, m)
-			mu.Unlock()
-		}(u)
-	}
-	wg.Wait()
-	return replies
 }
 
 func (r *Resolver) callOne(ctx context.Context, u *Upstream, q *dns.Msg) (*dns.Msg, error) {

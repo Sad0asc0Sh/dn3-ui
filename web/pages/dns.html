@@ -91,15 +91,13 @@
         <div class="picker-list" id="f-geo-list" hidden></div>
       </div></div>
       <div class="frow"><label class="mid">Layer</label><div>
-        <div class="radios" id="f-layer"><button type="button" data-v="L7">Layer 7</button><button type="button" data-v="L4">Layer 4</button><button type="button" data-v="DIRECT_CDN">Direct CDN</button></div>
+        <div class="radios" id="f-layer"><button type="button" data-v="L7">Layer 7</button><button type="button" data-v="L4">Layer 4</button></div>
         <div class="info reveal" id="i-l7" style="margin-top:10px"><svg class="icon icon-16" style="color:var(--s2)"><use href="#i-route"></use></svg><div>The client gets the target's main address. HTTPS and HTTP to these domains are forwarded by name. Nothing else to set up.</div></div>
         <div class="info reveal" id="i-l4" style="margin-top:10px" hidden><svg class="icon icon-16"><use href="#i-layers"></use></svg><div>For apps and games that don't use HTTPS.
           <ol><li>A client asks for one of these domains.</li><li>The panel answers with this group's <b>pool IP</b> instead of the real IP.</li><li>Traffic to that pool IP on the ports below is forwarded to the real IP.</li></ol>
           A port can belong to one group per pool IP. The panel checks this and picks a free pool IP for you.</div></div>
-        <div class="info reveal" id="i-cdn" style="margin-top:10px" hidden><svg class="icon icon-16" style="color:var(--s2)"><use href="#i-route"></use></svg><div>Downloads stay <b>direct</b> with zero proxy bandwidth. Picks a client-network-healthy IP strictly from the domain's real DNS RRset and falls back to normal DNS when evidence is missing.</div></div>
       </div></div>
-      <div class="frow" id="r-fwd"><label for="f-fwd">Forward to</label><div><select class="select" id="f-fwd"></select></div></div>
-      <div class="frow reveal" id="r-cdn" hidden><label for="f-cdn">CDN profile</label><div><select class="select mono" id="f-cdn"></select><div class="note">Configure profiles and switch between Off, Shadow, and Active in <a href="settings#cdn">Settings &gt; Direct CDN</a>.</div></div></div>
+      <div class="frow"><label for="f-fwd">Forward to</label><div><select class="select" id="f-fwd"></select></div></div>
       <div class="frow reveal" id="r-ingress"><label for="f-ingress">L7 ingress IPv4</label><div><input class="input mono" id="f-ingress" placeholder="Optional public ingress IP"><div class="note">Optional relay entry IP (not the exit node). Leave blank for direct mode. Requires the trusted PROXY v2 listeners configured for that exact ingress IP on this server.</div></div></div>
       <div class="frow reveal" id="r-ports"><label>Ports</label><div>
         <div id="f-ports" class="prows"></div>

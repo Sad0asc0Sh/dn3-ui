@@ -21,21 +21,26 @@ import (
 
 // Layers as stored.
 const (
-	Direct    = 0
-	L7        = 1
-	L4        = 2
-	DirectCDN = 3
+	Direct = 0
+	L7     = 1
+	L4     = 2
 )
 
-// LayerName returns DIRECT, L7, L4 or DIRECT_CDN.
+// NormalizeLayer maps historical/unknown unproxied layer codes to Direct.
+func NormalizeLayer(l int) int {
+	if l == L7 || l == L4 {
+		return l
+	}
+	return Direct
+}
+
+// LayerName returns DIRECT, L7 or L4.
 func LayerName(l int) string {
 	switch l {
 	case L7:
 		return "L7"
 	case L4:
 		return "L4"
-	case DirectCDN:
-		return "DIRECT_CDN"
 	}
 	return "DIRECT"
 }

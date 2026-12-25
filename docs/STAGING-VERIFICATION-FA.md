@@ -1,5 +1,8 @@
 # گزارش راستی‌آزمایی و ارزیابی مراحل ۴گانه (شاخه `staging/cache-cdn-v1`)
 
+> **اصلاحیه v0.4.3 (2026-12-25):** مرحله آزمایشی Direct CDN به‌دلیل عدم اثبات بهبود دانلود از سورس، API، پنل و ابزار پروب حذف شد. مسیر عادی DNS و گروه‌های L4/L7 مستقل حفظ شدند. [گزارش بازگردانی](ROLLBACK-DIRECT-CDN-FA.md).
+
+
 > این گزارش نتایج تست‌های خودکار، سازگاری با سرویس‌های فعلی (`v0.2.0-l7.1`)، عملکرد، امنیت/حریم خصوصی و مسیر Rollback هر مرحله را پیش از هرگونه استقرار در Production ثبت می‌کند.
 
 ---
@@ -32,39 +35,13 @@
 
 ### ۵. مسیر Rollback
 - بازگشت فوری بدون ری‌استارت از طریق API: ارسال `PUT /api/v1/settings/dns` با `cache_policy.mode: "legacy"` (بازگشت به کش سابق) یا `"off"` (غیرفعال‌سازی کش).
-- پاک‌سازی انتخابی اتمیک بدون ری‌استارت: `POST /api/v1/dns/cache/flush` با بدنه `{"partition": "direct|direct_cdn|engine|negative|error|all"}`.
+- پاک‌سازی انتخابی اتمیک بدون ری‌استارت: `POST /api/v1/dns/cache/flush` با بدنه `{"partition": "direct|engine|negative|error|all"}`.
 
 ---
 
-## مرحله ۲: Direct CDN (بدون پروکسی دانلود — Shadow ← پایلوت Xbox)
+## مرحله ۲: بازنشسته در v0.4.3
 
-### ۱. تست‌های خودکار و بیلد
-- `go test -count=1 -v ./internal/cdn/... ./internal/resolver/... ./internal/dnssrv/... ./internal/panel/... ./internal/store/... ./internal/engine/... ./internal/config/...` — **PASS**
-  - `TestXboxPilotAvoidsBadIPUsesOnlyLegitimateRRsetAndRespectsShadow`: شبیه‌سازی کامل سناریوی واقعی Xbox (`92.223.97.79` Timeout در برابر `20.112.52.29` با `58.5 Mbps` و `0% stall`)، رد قطعی IP نامرتبط خارج از RRset، رد قطعی شواهد با `vantage="germany"`، حفظ زنجیره `CNAME`، حفظ `TTL <= 25s` (عدم افزایش اجباری)، عملکرد دقیق حالت `shadow` و حفظ `AAAA`/`HTTPS`/`SVCB` در پیش‌فرض.
-  - `TestDNSSECSignedAnswerNeverMutatedAndEvidenceExpiryFallback`: عبور ۱۰۰٪ دست‌نخورده پاسخ امضاشده DNSSEC (`AD=true`, `RRSIG`) و بازگشت خودکار به DNS عادی پس از انقضای `EvidenceTTL`.
-  - `TestBaselineMigrationsFreshAndUpgrade`: ارتقای سالم دیتابیس از `v2 -> v3 -> v4` (`cdn_profile`) بدون آسیب به گروه‌های موجود.
-  - `TestRoutesAreDocumented` و `TestPanelCallsExist`: تایید کامل اندپوینت‌های جدید (`PUT /settings/cdn`, `GET /cdn/health`, `POST /cdn/probes/report`) و سازگاری فرانت‌اند.
-- `cd web && npm run check && npm run build` — **PASS** (`8 pages`).
-- `go build ./cmd/cdn-probe` (Windows) و `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./... && go build ./...` — **PASS**.
-
-### ۲. سازگاری با سرویس‌های فعلی
-- پروفایل نمونه `xbox-pilot` به‌صورت پیش‌فرض روی `rollout_mode: "off"` قرار دارد تا هیچ ترافیک موجودی تغییر نکند.
-- گروه‌های `DIRECT_CDN` به‌صورت قطعی وارد `engine.Config.Groups` نمی‌شوند (`0 بایت` ترافیک روی پروکسی L7/L4) و در `api_overview.go` و `logs/query.go` به‌عنوان ترافیک `Direct` (غیرپروکسی) شمارش می‌شوند.
-- کلید `groups.layer` با هر دو حالت قبلی `L7` (شامل `l7_ingress_ipv4`) و `L4` سازگاری کامل دارد.
-
-### ۳. عملکرد (Performance)
-- مسیر پاسخ DNS در `cdn.Selector.Resolve` کاملاً غیرمسدودشونده است (پروب واقعی دانلود و درصد توقف در ابزار جداگانه `cmd/cdn-probe` داخل شبکه مشتری اجرا و گزارش می‌شود).
-- استفاده از `SafeCache` پارتیشن `direct_cdn` با `DisallowStale=true` و هیسترزیس ۲۰٪ مانع نوسان انتخاب IP بین درخواست‌های متوالی می‌شود.
-
-### ۴. امنیت و حریم خصوصی
-- **رد شواهد سرور خارج:** `IsForeignEgressVantage` هر گزارشی با `vantage` آلمان/خروجی پروکسی را با HTTP `400` رد می‌کند.
-- **Strict RRset Provenance:** هیچ IP دستی یا خارج از RRset واقعی و منقضی‌نشده همان دامنه هرگز برگردانده نمی‌شود؛ IPهای خصوصی/Bogon حذف می‌شوند.
-- **یکپارچگی DNSSEC و رکوردها:** پاسخ‌های دارای `RRSIG`/`AD` هرگز تغییر داده نمی‌شوند و `AAAA`/`HTTPS`/`SVCB` در پیش‌فرض حذف نمی‌گردند.
-- **بدون داده شخصی:** گزارش‌های پروب و تصمیم‌های Shadow فاقد IP مشتری، URL خصوصی یا Credential هستند.
-
-### ۵. مسیر Rollback
-- تغییر فوری `rollout_mode` پروفایل به `"shadow"` یا `"off"` از طریق `PUT /api/v1/settings/cdn` (باعث Flush خودکار پارتیشن `direct_cdn` و بازگشت آنی به DNS عادی بدون ری‌استارت می‌شود).
-- یا غیرفعال کردن فقط گروه `DIRECT_CDN` در پنل بدون اثر بر سایر گروه‌ها یا حذف فایل دانلود مشتری.
+آزمایش شبکه واقعی توقف دانلود را برطرف نکرد و پروب معتبر ثبت نشد. نتایج پیشین تست‌های واحد در تاریخچه v0.4.2 محفوظ است.
 
 ---
 
@@ -88,7 +65,7 @@
 ### ۴. امنیت و حریم خصوصی
 - **قانون ایمنی نسخه ۱ (Pre-Send-Only):** هیچ بازپخش TLS یا HTTP پس از ارسال داده انجام نمی‌شود؛ هیچ MITM یا تغییر اعتبارسنجی TLS وجود ندارد.
 - **حفظ کامل فیلتر `allowedDest`:** IPهای خصوصی، Loopback، Link-Local، CGNAT و IPهای خود سرور پیش از Dial حذف می‌شوند.
-- **جداسازی کامل از Direct CDN:** جدول سلامت L7 منحصراً داخل موتور پروکسی است و هرگز با سلامت شبکه مشتری در Direct CDN ادغام نمی‌شود؛ در لاگ‌های فنی هیچ URL خصوصی یا Credential ثبت نمی‌گردد.
+- **جداسازی جدول سلامت:** جدول سلامت L7 منحصراً داخل موتور پروکسی است؛ در لاگ‌های فنی هیچ URL خصوصی یا Credential ثبت نمی‌گردد.
 
 ### ۵. مسیر Rollback
 - بازگشت آنی بدون ری‌استارت به رفتار تک-IP سابق از طریق `PUT /api/v1/settings/dns` با `{"l7_failover": {"enabled": false}}` (فوراً به موتور محلی و نودها اعمال می‌شود).
@@ -136,13 +113,9 @@ go test -race -count=1 ./...
 # ۲. بررسی سینتکس واقعی کرنل nftables روی ruleset تولیدی (نیاز به nft >= 0.9.4 و NET_ADMIN در محیط ایزوله):
 # nft -c -f /path/to/staging-ruleset.nft
 
-# ۳. بیلد باینری‌های لینوکس Staging و ابزار پروب شبکه مشتری:
+# ۳. بیلد باینری لینوکس Staging:
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/dns-ui-staging-linux-amd64 ./cmd/dns-ui
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o dist/cdn-probe-windows-amd64.exe ./cmd/cdn-probe
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/cdn-probe-linux-amd64 ./cmd/cdn-probe
 
-# ۴. اجرای آزمایشی پروب شبکه مشتری (حالت dry-run قبل از اتصال به پنل Staging):
-./dist/cdn-probe-windows-amd64.exe -dry-run -profile pilot-ir -vantage client-ir-isp -port 80 -proto http
 ```
 
 

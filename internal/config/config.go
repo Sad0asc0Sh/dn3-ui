@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Sir-MmD/dns-ui/internal/cdn"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -151,7 +150,6 @@ const (
 	KeyGeneral  = "general"
 	KeySSL      = "ssl"
 	KeyDNS      = "dns"
-	KeyCDN      = "cdn"
 	KeyGeo      = "geo"
 	KeyTelegram = "telegram"
 	KeyAPI      = "api"
@@ -209,24 +207,6 @@ func LoadUpdate(db *store.DB) Update {
 	v := DefaultUpdate()
 	db.GetJSON(KeyUpdate, &v)
 	return v
-}
-
-func LoadCDN(db *store.DB) cdn.Config {
-	var raw cdn.Config
-	if err := db.GetJSON(KeyCDN, &raw); err != nil || raw.Profiles == nil {
-		return cdn.DefaultConfig()
-	}
-	out := cdn.Config{Profiles: make(map[string]cdn.Profile, len(raw.Profiles))}
-	for k, p := range raw.Profiles {
-		if p.Name == "" {
-			p.Name = k
-		}
-		p = p.Normalize()
-		if p.Name != "" {
-			out.Profiles[p.Name] = p
-		}
-	}
-	return out
 }
 
 var pathRe = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)

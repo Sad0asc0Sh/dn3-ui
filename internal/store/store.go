@@ -94,10 +94,18 @@ var migrations = []string{
 		PRIMARY KEY(minute, node_id, layer)) WITHOUT ROWID;`,
 	`CREATE TABLE public_usage (ip TEXT NOT NULL, period TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(ip, period)) WITHOUT ROWID;`,
 	`ALTER TABLE groups ADD COLUMN l7_ingress_ipv4 TEXT NOT NULL DEFAULT '';`,
+	// Historical schema v4: keep this unused column so old database backups migrate in order.
 	`ALTER TABLE groups ADD COLUMN cdn_profile TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE groups ADD COLUMN l4_isolation TEXT NOT NULL DEFAULT 'legacy';
 	ALTER TABLE groups ADD COLUMN l4_overflow TEXT NOT NULL DEFAULT 'fail';
 	ALTER TABLE groups ADD COLUMN l4_pools TEXT NOT NULL DEFAULT '[]';`,
+	// v6: retire old experimental groups; retain their IDs and domain lists for audit,
+	// but never silently begin proxying previously direct traffic. The legacy column
+	// remains as inert schema history and the obsolete profile settings are removed.
+	`UPDATE groups SET enabled=0, layer='L7', name='[retired] ' || name,
+		cdn_profile='', pool_ip='', pool_auto=0, ports='[]', l7_ingress_ipv4=''
+		WHERE UPPER(layer)='DIRECT_CDN';
+	DELETE FROM settings WHERE key='cdn';`,
 }
 
 func migrate(db *sql.DB) error {

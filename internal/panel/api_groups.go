@@ -279,6 +279,9 @@ func (w *webServer) checkGroupAPI(rw http.ResponseWriter, r *http.Request) {
 
 // validateGroup cleans a group from the editor and fills in its pool IP.
 func (p *Panel) validateGroup(g *store.Group) error {
+	if g.Layer != "L7" && g.Layer != "L4" {
+		return errors.New("choose Layer 7 or Layer 4")
+	}
 	g.Name = strings.TrimSpace(g.Name)
 	if g.Name == "" {
 		return errors.New("enter a name")
@@ -328,32 +331,6 @@ func (p *Panel) validateGroup(g *store.Group) error {
 	if len(g.Domains) == 0 && len(g.Geosite) == 0 {
 		return errors.New("add at least one domain or geo category")
 	}
-	if g.Layer == "DIRECT_CDN" {
-		g.CDNProfile = strings.ToLower(strings.TrimSpace(g.CDNProfile))
-		if g.CDNProfile == "" {
-			return errors.New("choose a Direct CDN profile")
-		}
-		ccfg := config.LoadCDN(p.DB)
-		if _, ok := ccfg.Profiles[g.CDNProfile]; !ok {
-			return fmt.Errorf("CDN profile %q does not exist", g.CDNProfile)
-		}
-		// Keep a valid node_id FK (local node) while Layer == DIRECT_CDN guarantees zero proxying.
-		if g.NodeID == 0 {
-			if ln, err := p.DB.LocalNode(); err == nil {
-				g.NodeID = ln.ID
-			}
-		}
-		if _, err := p.DB.Node(g.NodeID); err != nil {
-			if ln, lerr := p.DB.LocalNode(); lerr == nil {
-				g.NodeID = ln.ID
-			} else {
-				return errors.New("local server node not found")
-			}
-		}
-		g.Ports, g.PoolIP, g.L7IngressIPv4 = []store.Port{}, "", ""
-		return nil
-	}
-	g.CDNProfile = ""
 	n, err := p.DB.Node(g.NodeID)
 	if err != nil {
 		return errors.New("choose where to forward to")
@@ -441,7 +418,7 @@ func (p *Panel) validateGroup(g *store.Group) error {
 			}
 		}
 	default:
-		return errors.New("choose Layer 7, Layer 4 or Direct CDN")
+		return errors.New("choose Layer 7 or Layer 4")
 	}
 	return nil
 }
@@ -461,7 +438,6 @@ func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 	var input struct {
 		store.Group
 		Ingress     *string  `json:"l7_ingress_ipv4"`
-		CDNProfile  *string  `json:"cdn_profile"`
 		L4Isolation *string  `json:"l4_isolation"`
 		L4Overflow  *string  `json:"l4_overflow"`
 		L4Pools     []string `json:"l4_pools"`
@@ -482,7 +458,6 @@ func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 		}
 		g.Position, g.Created = before.Position, before.Created
 		g.L7IngressIPv4 = before.L7IngressIPv4
-		g.CDNProfile = before.CDNProfile
 		g.L4Isolation = before.L4Isolation
 		g.L4Overflow = before.L4Overflow
 		if input.L4Pools == nil {
@@ -491,9 +466,6 @@ func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 	}
 	if input.Ingress != nil {
 		g.L7IngressIPv4 = *input.Ingress
-	}
-	if input.CDNProfile != nil {
-		g.CDNProfile = *input.CDNProfile
 	}
 	if input.L4Isolation != nil {
 		g.L4Isolation = *input.L4Isolation
@@ -568,9 +540,6 @@ func groupDiff(a, b *store.Group) string {
 	if a.L7IngressIPv4 != b.L7IngressIPv4 {
 		parts = append(parts, "L7 ingress "+b.L7IngressIPv4)
 	}
-	if a.CDNProfile != b.CDNProfile {
-		parts = append(parts, "CDN profile "+b.CDNProfile)
-	}
 	if a.Enabled != b.Enabled {
 		if b.Enabled {
 			parts = append(parts, "enabled")
@@ -597,7 +566,11 @@ func (w *webServer) toggleGroup(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such group")
 		return
 	}
-	if in.Enabled && g.Layer != "DIRECT_CDN" {
+	if in.Enabled {
+		if g.Layer != "L7" && g.Layer != "L4" {
+			writeErr(rw, 400, "choose Layer 7 or Layer 4 first")
+			return
+		}
 		n, err := w.p.DB.Node(g.NodeID)
 		if err != nil {
 			writeErr(rw, 400, "the server this group forwards to is gone: edit the group first")

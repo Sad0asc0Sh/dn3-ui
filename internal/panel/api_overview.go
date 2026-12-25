@@ -29,7 +29,7 @@ func (p *Panel) proxiedShare(window time.Duration) float64 {
 			break
 		}
 		n++
-		if q.Layer == logs.L7 || q.Layer == logs.L4 {
+		if q.Layer != logs.Direct {
 			px++
 		}
 	}
@@ -117,7 +117,6 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 	hist := make([][3]int, 60)
 	cut := now.Add(-5 * time.Minute).UnixMilli()
 	var mix [3]int
-	var directCDN int
 	var nx, total int
 	var up []int
 	for _, q := range qs {
@@ -125,23 +124,17 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 			break
 		}
 		total++
-		slot := q.Layer
-		if q.Layer == logs.DirectCDN {
-			directCDN++
-			slot = logs.Direct // Direct CDN is unproxied direct download traffic
-		}
-		if slot >= 0 && slot < len(mix) {
-			mix[slot]++
-		}
+		layer := logs.NormalizeLayer(q.Layer)
+		mix[layer]++
 		if q.Rcode == dns.RcodeNameError {
 			nx++
 		}
-		if (q.Layer == logs.Direct || q.Layer == logs.DirectCDN) && !q.Cache && q.Rcode != dns.RcodeRefused && len(up) < 5000 {
+		if layer == logs.Direct && !q.Cache && q.Rcode != dns.RcodeRefused && len(up) < 5000 {
 			up = append(up, q.MS)
 		}
 		age := int(now.Sub(time.UnixMilli(q.TS)).Seconds())
-		if age >= 0 && age < 60 && slot >= 0 && slot < 3 { // a node whose clock runs ahead sends times from the future
-			hist[59-age][slot]++
+		if age >= 0 && age < 60 { // a node whose clock runs ahead sends times from the future
+			hist[59-age][layer]++
 		}
 	}
 	sort.Ints(up)
@@ -195,7 +188,7 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 		"kpi":       k,
 		"throttled": th,
 		"hist":      hist,
-		"mix":       map[string]any{"l7": mix[logs.L7], "l4": mix[logs.L4], "direct": mix[logs.Direct], "direct_cdn": directCDN, "total": total, "nx": nx, "p50": pct(.5), "p95": pct(.95)},
+		"mix":       map[string]any{"l7": mix[logs.L7], "l4": mix[logs.L4], "direct": mix[logs.Direct], "total": total, "nx": nx, "p50": pct(.5), "p95": pct(.95)},
 		"dns":       map[string]any{"running": running, "since": since.Unix(), "listeners": listeners},
 		"host":      map[string]any{"name": host, "os": osName(), "arch": runtime.GOARCH, "cpu": cpu, "cpus": runtime.NumCPU(), "ram_used": used, "ram_total": totalMem, "disk_used": disk - free, "disk_total": disk, "net_bps": netBps},
 		"top_sni":   top,

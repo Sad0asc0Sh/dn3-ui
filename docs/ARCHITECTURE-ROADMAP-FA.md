@@ -1,5 +1,8 @@
 # نقشه معماری و قرارداد فنی توسعه ۴ مرحله‌ای DNS-UI
 
+> **اصلاحیه v0.4.3 (2026-12-25):** مرحله آزمایشی Direct CDN به‌دلیل عدم اثبات بهبود دانلود از سورس، API، پنل و ابزار پروب حذف شد. مسیر عادی DNS و گروه‌های L4/L7 مستقل حفظ شدند. [گزارش بازگردانی](ROLLBACK-DIRECT-CDN-FA.md).
+
+
 **تاریخ تصویب طرح:** 2026-12-25 | **شاخه Staging:** `staging/cache-cdn-v1` | **پایه مستقر:** `v0.2.0-l7.1`  
 **سیاست انتشار:** هیچ تغییری بدون تکمیل تست‌های واحد و عبور از دروازه پذیرش محیط مجزا (Staging) وارد Production نمی‌شود.
 
@@ -23,23 +26,17 @@
 flowchart TB
     subgraph ClientNet["شبکه مشتری (Whitelist ON)"]
         Client["Client (Windows / Android)"]
-        Probe["Client-Network Probe Agent\nاندازه‌گیری Throughput + Stall% + TCP\n(هرگز از سرور آلمان!)"]
     end
 
     subgraph PanelDE["پنل و DNS در آلمان (Staging / v0.2.0-l7.2)"]
-        DNS["dnssrv.Server\nPolicy -> L7 | L4 | DIRECT_CDN | DIRECT"]
-        Cache["مرحله ۱: Safe Cache Core\n5 پارتیشن: direct | direct_cdn | engine | negative | error\nSingleflight + بدون افزایش TTL + حفظ DNSSEC\nECS خاموش + Serve-Stale ممنوع برای CDN/حساس"]
-        CDN["مرحله ۲: Direct CDN Engine\nفقط IPهای RRset واقعی همان دامنه\nسلامت از شبکه مشتری (Throughput + Stall%)\nFallback: DNS عادی (۰ بایت پروکسی)"]
+        DNS["dnssrv.Server\nPolicy -> L7 | L4 | DIRECT"]
+        Cache["مرحله ۱: Safe Cache Core\n4 پارتیشن: direct | engine | negative | error\nSingleflight + بدون افزایش TTL + حفظ DNSSEC\nECS خاموش + Serve-Stale ممنوع برای مسیر حساس"]
         L7["مرحله ۳: L7 Pre-Send Failover\nتلاش IP جایگزین فقط در مرحله Dial\nقبل از ارسال هر داده ClientHello/HTTP\nجدول سلامت: (host, port, egress, ip)"]
         L4["مرحله ۴: L4 Strict Isolation\nنگاشت (client . pool_ip) -> real_ip در nftables\nفقط روی استخر IPv4 قابل‌مسیریابی\nعدم بازنویسی مقصد فعال / DNS TTL معتبر"]
     end
 
     Client -->|"DNS Query"| DNS
-    Probe -->|"متریک فنی بدون URL/IP کامل مشتری"| CDN
     DNS -->|"DIRECT"| Cache
-    DNS -->|"DIRECT_CDN (پایلوت Xbox)"| CDN --> Cache
-    CDN -->|"پاسخ مستقیم IP سالم همان دامنه"| Client
-    Client -.->|"دانلود مستقیم (۰ بایت روی پروکسی)"| RealCDN["CDN Edge"]
     DNS -->|"L7 (آلمان یا Ingress ایران)"| L7
     DNS -->|"L4 (Strict)"| L4
 ```
@@ -49,9 +46,8 @@ flowchart TB
 ## ۳. قرارداد فنی مرحله ۱: Safe Cache Core (اولویت اول — Staging)
 
 ### قوانین اجباری
-1. **۵ پارتیشن مستقل با سقف ظرفیت مجزا و ۳۲ شارد (LRU دترمینیستیک):**
+1. **۴ پارتیشن مستقل با سقف ظرفیت مجزا و ۳۲ شارد (LRU دترمینیستیک):**
    - `direct`: پاسخ‌های مثبت `NOERROR` (دارای Answer).
-   - `direct_cdn`: پاسخ‌های Direct CDN تفکیک‌شده بر اساس `network_profile` و `policy_epoch`.
    - `engine`: رزولوشن خروجی موتور مسیریابی (نود)، کاملاً جدا از کش پاسخ کلاینت.
    - `negative`: پاسخ‌های منفی `NXDOMAIN` و `NODATA` طبق **RFC 2308** (سهمیه محدود تا سیل ساب‌دامین کش مثبت را تخلیه نکند).
    - `error`: **کش خطای کوتاه‌مدت جداگانه طبق RFC 9520** (پیش‌فرض `5s`، حداکثر `15s`) تنها پس از شکست تمام مسیرهای مجاز.
@@ -65,7 +61,7 @@ flowchart TB
 4. **مدیریت خطا و Serve-Stale:**
    - در خطای Transport یا RCODEهای موقت (`SERVFAIL` / `REFUSED`)، Upstream مجاز بعدی امتحان می‌شود؛ `NXDOMAIN` معتبر هرگز به زور جایگزین نمی‌شود.
    - پس از شکست تمام مسیرهای مجاز، نتیجه در پارتیشن `error` با TTL کوتاه (`5s`) ذخیره می‌شود.
-   - **Serve-Stale پیش‌فرض خاموش است** و در کد برای پارتیشن‌های `direct_cdn`، `negative`، `error` و مسیرهای حساس/پویای بازی **مطلقاً غیرمجاز** است.
+   - **Serve-Stale پیش‌فرض خاموش است** و در کد برای پارتیشن‌های `negative`، `error` و مسیرهای حساس/پویای بازی **مطلقاً غیرمجاز** است.
 5. **Singleflight، حفظ کش هنگام `Rebuild()` و بازگشت کنترل‌شده:**
    - ادغام درخواست‌های همزمان (`singleflight`) با کانتکست مستقل (bounded timeout).
    - حفظ نمونه `SafeCache` در `Panel.Rebuild()` و `Engine.Apply()`؛ فقط در تغییر واقعی Upstream یا سیاست مربوط، `epoch` همان پارتیشن افزایش می‌یابد.
@@ -74,29 +70,9 @@ flowchart TB
 
 ---
 
-## ۴. قرارداد فنی مرحله ۲: Direct CDN (Shadow ← پایلوت Xbox)
+## ۴. مرحله ۲: حذف‌شده در v0.4.3
 
-### قوانین اجباری
-1. **محدوده دقیق پایلوت (بدون Wildcard گسترده و بدون IP دائمی):**
-   - فقط ۳ دامنه دقیق:
-     - `tlu.dl.delivery.mp.microsoft.com`
-     - `1d.tlu.dl.delivery.mp.microsoft.com`
-     - `assets1.xboxlive.com`
-   - فقط روی **یک اشتراک آزمایشی (Whitelist Client)**؛ Windows Update، مجوز و بقیه اشتراک‌ها بدون تغییر.
-2. **فقط IPهای معتبر همان دامنه (`Strict RRset Provenance`):**
-   - هیچ IP دستی، استخر دلخواه یا Override دائمی تزریق نمی‌شود.
-   - تنها IPهای برگشتی از RRset واقعی همان دامنه از Upstreamهای مورد اعتماد و **حداکثر تا پایان TTL واقعی همان پاسخ Upstream** (`TTL <= upstreamTTL`) نامزد بررسی هستند.
-3. **ارزیابی سلامت از شبکه مشتری (نه سرور آلمان!):**
-   - شواهد سلامت فقط از دید **شبکه مشتری** پذیرفته می‌شود (پروبر سبک `cmd/cdn-probe` با ارسال متریک فنی به `POST /api/v1/cdn/probes/report`).
-   - سنجه‌های الزامی علاوه بر TCP Connect:
-     - **سرعت واقعی دریافت (`throughput_mbps`)** در نمونه کنترل‌شده؛
-     - **درصد زمان توقف (`stall_pct`)** برای تشخیص افت‌های نزدیک صفر (`0.01–0.12 Mbps`)؛
-     - **نرخ خطای TCP / Reset** و **انقضای کوتاه شواهد (`evidence_ttl`)** تا هر IP ناموفق (مانند `92.223.97.79` در پروفایل آزمایشی) صرفاً موقتاً و محدود به همان پروفایل شاهد منفی باشد.
-4. **تضمین دانلود مستقیم بدون پروکسی و حفظ `AAAA`/`HTTPS`/`SVCB` و DNSSEC:**
-   - گروه‌های `DIRECT_CDN` وارد موتور پروکسی L7/L4 نمی‌شوند (**۰ بایت** مصرف سرور).
-   - در صورت شکست یا فقدان شواهد کافی، بازگشت قطعی به **DNS عادی** است و هرگز خودکار وارد تونل نمی‌شود.
-   - حذف `AAAA` و `HTTPS/SVCB` به‌صورت عمومی انجام **نمی‌شود** (هر دو پیش‌فرض `false`؛ فقط با اثبات نیاز موردی و بدون هرگونه نقض یا تغییر RRset امضاشده **DNSSEC**).
-5. **چرخه آزمایش:** ابتدا `rollout_mode = "shadow"` (ثبت مقایسه بدون تغییر پاسخ)، سپس پایلوت ۳۰ دقیقه‌ای روی اشتراک آزمایشی Xbox، بررسی نرخ RX، درصد سرعت صفر، خطای TCP، صف دیسک و ۰ بایت ترافیک L7، و اجرای Rollback.
+این مرحله دیگر بخشی از معماری اجرایی نیست. تاریخچه آن در Git نسخه v0.4.2 محفوظ است.
 
 ---
 
@@ -108,7 +84,7 @@ flowchart TB
    - **پس از برقراری TCP و ارسال هرگونه داده (`ClientHello` یا هدر HTTP)، هیچ بازپخشی (Replay) انجام نمی‌شود**؛ TLS بدون دستکاری یا MITM عبور می‌کند.
    - شامل هر دو مسیر L7 مستقیم آلمان و ورودی `PROXY v2` ایران.
 2. **جدول سلامت تفکیک‌شده (بدون Blacklist سراسری IP):**
-   - کلید سلامت دقیقاً `(hostnameLower, port, egressPath, destIP)` با انقضای کوتاه و مخصوص خروجی L7 آلمان (کاملاً جدا از سلامت شبکه مشتری در Direct CDN).
+   - کلید سلامت دقیقاً `(hostnameLower, port, egressPath, destIP)` با انقضای کوتاه و مخصوص خروجی L7 آلمان.
 3. **متریک و آزمون بازگشت:** ثبت `dest_ip`، تعداد تلاش و دلیل خطای Dial (بدون URL خصوصی یا داده احراز هویت) و آزمون بازگشت برای YouTube، Instagram، Telegram Web، X، Riot و Microsoft Store / Xbox Sign-in.
 
 ---
@@ -133,7 +109,7 @@ flowchart TB
 
 1. **فاز الف (هم‌اکنون):** یکپارچه‌سازی و اصلاح مستندات + هم‌ترازی پچ `v0.2.0-l7.1` روی شاخه مجزا `staging/cache-cdn-v1` + تست‌های خط مبنا.
 2. **فاز ب (Staging — مرحله ۱):** پیاده‌سازی و آزمایش کامل `Safe Cache Core` در محیط مجزا (`go test -race` + ماتریس پذیرش TTL/SOA/RFC 9520/DNSSEC/Singleflight/Rebuild/ECS/Rollback).
-3. **فاز ج (Staging — مرحله ۲):** پیاده‌سازی و آزمایش `Direct CDN` ابتدا در حالت `shadow` و سپس پایلوت ۳۰ دقیقه‌ای اشتراک آزمایشی Xbox (نرخ RX، درصد توقف، خطای TCP، صف دیسک، ۰ بایت پروکسی و Rollback).
+3. **فاز ج (مرحله ۲):** حذف‌شده در v0.4.3؛ آزمون ریشه‌ای Xbox مستقل از این قابلیت ادامه می‌یابد.
 4. **فاز د (پس از تایید فاز ب و ج):** پیاده‌سازی و آزمایش مرحله ۳ (`L7 Failover`) و مرحله ۴ (`L4 Isolation`).
 
 ### مراجع استاندارد

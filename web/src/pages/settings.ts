@@ -2,28 +2,11 @@ import { $, ApiError, ago, bytes, closeModals, confirmBox, dateOnly, del, esc, f
 import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
-interface CDNProfile {
-  name: string; network_profile: string; rollout_mode: string; domains?: string[];
-  max_ttl: number; evidence_ttl: number; min_throughput_mbps: number; max_stall_pct: number;
-  max_answers: number; suppress_aaaa: boolean; suppress_https_svcb: boolean;
-}
-interface CDNHealthEntry {
-  network_profile: string; domain: string; ip: string; vantage: string; port: number; proto: string;
-  state: string; connect_ok: boolean; connect_ms: number; throughput_mbps: number; stall_pct: number;
-  sample_bytes: number; err_reason?: string; observed_at: number; expires_at: number;
-}
-interface CDNHealthStats {
-  active_served: number; shadow_evaluated: number; fallback_direct: number;
-  dnssec_passthrough: number; unhealthy_avoided: number; probes_ingested: number; probes_rejected: number;
-}
-interface CDNHealthResp { stats?: CDNHealthStats; profiles?: Record<string, CDNProfile>; health?: CDNHealthEntry[] }
-interface CDNSaveResp { ok: boolean; cdn?: { profiles: Record<string, CDNProfile> } }
 interface Settings {
   general: { listen_ip: string; port: number; path: string; domain: string; whitelist: boolean; public_limit_gb: number; public_speed_mbps: number; retention: boolean };
   ssl: { method: string; email: string; http_port: number; cf_token: string; cert_path: string; key_path: string; auto_renew: boolean };
   cert: { domain: string; issuer: string; expires: number; days: number; valid: boolean; short: boolean };
   dns: { listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number };
-  cdn: { profiles: Record<string, CDNProfile> };
   geo: { interval_h: number };
   telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string };
   api: { enabled: boolean };
@@ -39,13 +22,11 @@ const NAMES: Record<string, [string, string]> = { udp: ['UDP', 'Plain DNS'], tcp
 start(async () => {
   // tabs
   const tabs = document.querySelectorAll<HTMLElement>('.vtab'), panes = document.querySelectorAll<HTMLElement>('.spane');
-  let onTab: ((t: string) => void) | null = null;
   function go(t: string) {
     if (!document.querySelector('.spane[data-pane="' + t + '"]')) t = 'general';
     tabs.forEach(b => b.classList.toggle('on', b.getAttribute('data-tab') === t));
     panes.forEach(p => p.classList.toggle('on', p.getAttribute('data-pane') === t));
     if (location.hash !== '#' + t) history.replaceState(null, '', '#' + t);
-    if (onTab) onTab(t);
   }
   tabs.forEach(b => b.addEventListener('click', () => go(b.getAttribute('data-tab')!)));
   window.addEventListener('hashchange', () => go(location.hash.slice(1)));
@@ -157,213 +138,6 @@ start(async () => {
   }
   fillDNS();
   refreshDns();
-
-  // ---- Direct CDN ----
-  let cdnHealth: CDNHealthResp | null = null;
-  let cdnBusy = false;
-  let cdnEditKey = '';
-  let cdnModalMode = 'off';
-  const cdnMap = (): Record<string, CDNProfile> => (S.cdn && S.cdn.profiles) || {};
-  function cloneCDNProfiles(): Record<string, CDNProfile> {
-    const src = cdnMap();
-    const out: Record<string, CDNProfile> = {};
-    for (const k of Object.keys(src)) out[k] = Object.assign({}, src[k], src[k].domains ? { domains: src[k].domains!.slice() } : {});
-    return out;
-  }
-  function cdnBadgeDraw(list: CDNProfile[]) {
-    const badge = $('cdn-badge');
-    const hasActive = list.some(p => p.rollout_mode === 'active');
-    const hasShadow = list.some(p => p.rollout_mode === 'shadow');
-    if (hasActive) {
-      badge.hidden = false;
-      badge.textContent = 'active';
-      badge.className = 'badge ok';
-    } else if (hasShadow) {
-      badge.hidden = false;
-      badge.textContent = 'shadow';
-      badge.className = 'badge warn';
-    } else {
-      badge.hidden = true;
-    }
-  }
-  function cdnEvidenceSummary(net: string): string {
-    const entries = (cdnHealth && cdnHealth.health) || [];
-    const mine = entries.filter(e => e.network_profile === net);
-    if (!mine.length) return '<span class="muted">No fresh probes</span>';
-    const h = mine.filter(e => e.state === 'healthy').length;
-    const d = mine.filter(e => e.state === 'degraded').length;
-    const u = mine.filter(e => e.state === 'unhealthy').length;
-    const parts: string[] = [];
-    if (h) parts.push('<span class="pill pill--ok">' + h + ' healthy</span>');
-    if (d) parts.push('<span class="pill pill--warn">' + d + ' degraded</span>');
-    if (u) parts.push('<span class="pill pill--error">' + u + ' unhealthy</span>');
-    return '<span style="display:inline-flex;gap:4px;flex-wrap:wrap">' + (parts.join('') || '<span class="muted">' + mine.length + ' entries</span>') + '</span>';
-  }
-  function drawCDN() {
-    const list = Object.values(cdnMap()).sort((a, b) => a.name.localeCompare(b.name));
-    cdnBadgeDraw(list);
-    $('cdn-rows').innerHTML = list.length ? list.map(p => {
-      const m = p.rollout_mode || 'off';
-      const modes = ['off', 'shadow', 'active'].map(v => '<button type="button" data-cdn-quick="' + esc(p.name) + '" data-mode="' + v + '"' + (m === v ? ' class="on"' : '') + (cdnBusy ? ' disabled' : '') + '>' + (v === 'off' ? 'Off' : v === 'shadow' ? 'Shadow' : 'Active') + '</button>').join('');
-      const meta = esc(p.network_profile) + ' · max ' + p.max_ttl + 's TTL · ≥' + p.min_throughput_mbps + ' Mbps · ≤' + p.max_stall_pct + '% stall';
-      return '<tr><td><b class="mono" style="font-weight:600">' + esc(p.name) + '</b><span class="cdn-sub">' + meta + '</span></td>'
-        + '<td><div class="radios cdn-modes">' + modes + '</div></td>'
-        + '<td>' + cdnEvidenceSummary(p.network_profile) + '</td>'
-        + '<td class="r" style="white-space:nowrap"><button class="icon-btn" data-cdn-edit="' + esc(p.name) + '" aria-label="Edit ' + esc(p.name) + '">' + icon('i-edit', 'icon-16') + '</button>'
-        + '<button class="icon-btn danger" data-cdn-del="' + esc(p.name) + '" aria-label="Delete ' + esc(p.name) + '">' + icon('i-trash', 'icon-16') + '</button></td></tr>';
-    }).join('') : '<tr><td colspan="4" class="empty">No Direct CDN profiles yet.</td></tr>';
-  }
-  function drawCDNHealth() {
-    const st = cdnHealth && cdnHealth.stats;
-    const stats: [string, string][] = st ? [
-      ['Active served', st.active_served.toLocaleString('en-US')],
-      ['Shadow evaluated', st.shadow_evaluated.toLocaleString('en-US')],
-      ['Fallback direct', st.fallback_direct.toLocaleString('en-US')],
-      ['Unhealthy avoided', st.unhealthy_avoided.toLocaleString('en-US')],
-      ['Probes ingested', st.probes_ingested.toLocaleString('en-US')],
-      ['Probes rejected', st.probes_rejected.toLocaleString('en-US')],
-    ] : [];
-    $('cdn-stats').innerHTML = stats.map(x => '<div><small>' + esc(x[0]) + '</small><b>' + esc(x[1]) + '</b></div>').join('');
-    const entries = (cdnHealth && cdnHealth.health) || [];
-    $('cdn-health-rows').innerHTML = entries.length ? entries.map(e => {
-      const cls = e.state === 'healthy' ? 'pill--ok' : e.state === 'degraded' ? 'pill--warn' : e.state === 'unhealthy' ? 'pill--error' : 'pill--off';
-      const spd = e.sample_bytes > 0 ? e.throughput_mbps.toFixed(1) + ' Mbps' : '-';
-      const stl = e.sample_bytes > 0 ? Math.round(e.stall_pct) + '%' : '-';
-      return '<tr><td class="mono">' + esc(e.domain) + '</td><td class="mono">' + esc(e.ip) + '</td><td class="mono muted">' + esc(e.network_profile) + '</td>'
-        + '<td><span class="pill ' + cls + '">' + esc(e.state) + '</span></td>'
-        + '<td class="r mono">' + esc(spd) + '</td><td class="r mono">' + esc(stl) + '</td><td class="r mono muted">' + ago(e.observed_at) + '</td></tr>';
-    }).join('') : '<tr><td colspan="7" class="empty">No fresh probe evidence yet</td></tr>';
-  }
-  async function refreshCDNHealth() {
-    cdnHealth = await get<CDNHealthResp>('cdn/health');
-    if (cdnHealth && cdnHealth.profiles) {
-      S.cdn = { profiles: cdnHealth.profiles };
-    }
-    drawCDN();
-    drawCDNHealth();
-  }
-  async function saveCDN(profiles: Record<string, CDNProfile>, msg: string) {
-    if (cdnBusy) return;
-    cdnBusy = true;
-    drawCDN();
-    try {
-      const r = await put<CDNSaveResp>('settings/cdn', { profiles });
-      S.cdn = r.cdn || { profiles };
-      toast(msg);
-      refreshCDNHealth().catch(() => { /* ignore */ });
-    } finally {
-      cdnBusy = false;
-      drawCDN();
-    }
-  }
-  function setCDNModalMode(m: string) {
-    cdnModalMode = m;
-    $('cdn-mode').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-mode') === m));
-  }
-  function openCDNModal(p: CDNProfile | null) {
-    cdnEditKey = p ? p.name : '';
-    $('cdn-m-title').textContent = p ? 'Edit profile · ' + p.name : 'New Direct CDN profile';
-    inp('cdn-name').value = p ? p.name : '';
-    inp('cdn-name').disabled = !!p;
-    inp('cdn-net').value = p ? p.network_profile : 'pilot-ir';
-    setCDNModalMode(p ? (p.rollout_mode || 'off') : 'off');
-    inp('cdn-ttl').value = String(p ? p.max_ttl : 60);
-    inp('cdn-evttl').value = String(p ? p.evidence_ttl : 600);
-    inp('cdn-tp').value = String(p ? p.min_throughput_mbps : 2);
-    inp('cdn-stall').value = String(p ? p.max_stall_pct : 20);
-    inp('cdn-ans').value = String(p ? p.max_answers : 1);
-    inp('cdn-no4').checked = !!(p && p.suppress_aaaa);
-    inp('cdn-nosvcb').checked = !!(p && p.suppress_https_svcb);
-    openModal('m-cdn');
-  }
-  $('cdn-new').addEventListener('click', () => openCDNModal(null));
-  $('cdn-mode').addEventListener('click', e => {
-    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-mode]');
-    if (b) setCDNModalMode(b.getAttribute('data-mode')!);
-  });
-  $('cdn-save').addEventListener('click', async () => {
-    const name = inp('cdn-name').value.trim().toLowerCase();
-    const net = inp('cdn-net').value.trim().toLowerCase();
-    const maxTTL = +inp('cdn-ttl').value;
-    const evTTL = +inp('cdn-evttl').value;
-    const minTP = +inp('cdn-tp').value;
-    const maxStall = +inp('cdn-stall').value;
-    const maxAns = +inp('cdn-ans').value;
-    if (!name || /\s/.test(name)) { toast('Enter a profile name without spaces', 'err'); return; }
-    if (!net) { toast('Enter a network profile', 'err'); return; }
-    if (!(maxTTL >= 1 && maxTTL <= 300)) { toast('Max TTL must be between 1 and 300 seconds', 'err'); return; }
-    if (!(evTTL >= 1 && evTTL <= 3600)) { toast('Evidence TTL must be between 1 and 3600 seconds', 'err'); return; }
-    if (!(minTP > 0)) { toast('Min speed must be greater than 0 Mbps', 'err'); return; }
-    if (!(maxStall >= 1 && maxStall <= 100)) { toast('Max stall must be between 1 and 100%', 'err'); return; }
-    if (!(maxAns >= 1 && maxAns <= 4)) { toast('Max answers must be between 1 and 4', 'err'); return; }
-    const next = cloneCDNProfiles();
-    if (!cdnEditKey && next[name]) { toast('Profile "' + name + '" already exists', 'err'); return; }
-    const existing = cdnEditKey ? next[cdnEditKey] : undefined;
-    const prof: CDNProfile = {
-      name,
-      network_profile: net,
-      rollout_mode: cdnModalMode,
-      max_ttl: Math.round(maxTTL),
-      evidence_ttl: Math.round(evTTL),
-      min_throughput_mbps: minTP,
-      max_stall_pct: maxStall,
-      max_answers: Math.round(maxAns),
-      suppress_aaaa: inp('cdn-no4').checked,
-      suppress_https_svcb: inp('cdn-nosvcb').checked,
-    };
-    if (existing && existing.domains && existing.domains.length) prof.domains = existing.domains.slice();
-    next[name] = prof;
-    const btn = $('cdn-save'); btn.classList.add('busy');
-    try {
-      await saveCDN(next, name + ' saved (' + cdnModalMode + ')');
-      closeModals();
-    } catch (e) { fail(e); } finally { btn.classList.remove('busy'); }
-  });
-  $('cdn-rows').addEventListener('click', async e => {
-    const t = e.target as HTMLElement;
-    const qb = t.closest<HTMLElement>('[data-cdn-quick]');
-    if (qb) {
-      const name = qb.getAttribute('data-cdn-quick')!;
-      const mode = qb.getAttribute('data-mode')!;
-      const cur = cdnMap()[name];
-      if (!cur || cur.rollout_mode === mode || cdnBusy) return;
-      const next = cloneCDNProfiles();
-      next[name].rollout_mode = mode;
-      try { await saveCDN(next, name + ' switched to ' + mode); } catch (er) { fail(er); }
-      return;
-    }
-    const eb = t.closest<HTMLElement>('[data-cdn-edit]');
-    if (eb) {
-      const p = cdnMap()[eb.getAttribute('data-cdn-edit')!];
-      if (p) openCDNModal(p);
-      return;
-    }
-    const db = t.closest<HTMLElement>('[data-cdn-del]');
-    if (db) {
-      const name = db.getAttribute('data-cdn-del')!;
-      if (await confirmBox('Delete ' + name + '?', 'Profiles currently used by a Direct CDN DNS group cannot be deleted.', 'Delete')) {
-        const next = cloneCDNProfiles();
-        delete next[name];
-        try { await saveCDN(next, name + ' deleted'); } catch (er) { fail(er); }
-      }
-    }
-  });
-  $('cdn-refresh').addEventListener('click', async () => {
-    const b = $('cdn-refresh'); b.classList.add('spin');
-    try { await refreshCDNHealth(); } catch (e) { fail(e); } finally { b.classList.remove('spin'); }
-  });
-  $('cdn-flush').addEventListener('click', async () => {
-    const b = $('cdn-flush'); b.classList.add('busy');
-    try {
-      await post('dns/cache/flush', { partition: 'direct_cdn' });
-      toast('Direct CDN cache flushed');
-      refreshCDNHealth().catch(() => { /* ignore */ });
-    } catch (e) { fail(e); } finally { b.classList.remove('busy'); }
-  });
-  drawCDN();
-  drawCDNHealth();
-  refreshCDNHealth().catch(() => { /* optional */ });
-  onTab = (t: string) => { if (t === 'cdn') refreshCDNHealth().catch(() => { /* ignore */ }); };
 
   // ---- geo ----
   async function fillGeo() {

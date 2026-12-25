@@ -95,16 +95,6 @@ func TestBaselineMigrationsFreshAndUpgrade(t *testing.T) {
 			t.Fatalf("read v3 group=%+v err=%v", got, err)
 		}
 
-		// Migration #4: DIRECT_CDN group with cdn_profile persists cleanly alongside existing groups.
-		gCDN := &Group{Name: "Xbox Download Direct CDN", Enabled: true, Layer: "DIRECT_CDN", NodeID: 1, CDNProfile: "xbox-pilot", Domains: []string{"assets1.xboxlive.com"}}
-		if err := d.SaveGroup(gCDN); err != nil {
-			t.Fatalf("save v4 DIRECT_CDN group failed: %v", err)
-		}
-		gotCDN, err := d.Group(gCDN.ID)
-		if err != nil || gotCDN.Layer != "DIRECT_CDN" || gotCDN.CDNProfile != "xbox-pilot" {
-			t.Fatalf("read v4 DIRECT_CDN group=%+v err=%v", gotCDN, err)
-		}
-
 		// Migration #5: pre-existing L4 group migrated safely to legacy, while new strict L4 group persists multi-IP pools.
 		if g5.L4Isolation != "legacy" || g5.L4Overflow != "fail" {
 			t.Fatalf("migrated v2 L4 group should default to legacy/fail for backward compatibility, got %q/%q", g5.L4Isolation, g5.L4Overflow)
@@ -128,4 +118,74 @@ func TestBaselineMigrationsFreshAndUpgrade(t *testing.T) {
 			t.Fatalf("read v5 strict L4 group=%+v err=%v", gotIso, err)
 		}
 	})
+}
+
+// Releasing v0.4.3 on an existing v0.4.2 DB must not turn formerly direct
+// downloads into proxied ones, or modify any of the established L4/L7 groups.
+func TestRetireExperimentalCDNFromV5(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v5.db")
+	raw, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("CREATE TABLE schema_version (v INTEGER NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("v%d: %v", i+1, err)
+		}
+		if _, err := raw.Exec("INSERT INTO schema_version(v) VALUES (?)", i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := raw.Exec(`INSERT INTO nodes(id,name,local,enabled,addr,l7,l4,pool,joined,created) VALUES(1,'This server',1,1,'203.0.113.1',1,1,'["203.0.113.1"]',1,1);
+	INSERT INTO groups(id,name,enabled,position,domains,geosite,layer,node_id,created,updated,l7_ingress_ipv4) VALUES(3,'Existing L7',1,1,'["www.example.com"]','[]','L7',1,1,1,'203.0.113.2');
+	INSERT INTO groups(id,name,enabled,position,domains,geosite,layer,node_id,created,updated,pool_ip,l4_isolation,l4_overflow,l4_pools,ports) VALUES(5,'Existing L4',1,2,'["game.example.com"]','[]','L4',1,1,1,'203.0.113.1','strict','fail','["203.0.113.1"]','[{"proto":"tcp","from":9339}]');
+	INSERT INTO groups(id,name,enabled,position,domains,geosite,layer,node_id,created,updated,cdn_profile) VALUES(15,'Xbox Pilot',1,3,'["assets1.xboxlive.com"]','[]','DIRECT_CDN',1,1,1,'xbox-pilot'),(16,'Disabled Pilot',0,4,'["tlu.dl.delivery.mp.microsoft.com"]','[]','DIRECT_CDN',1,1,1,'xbox-pilot');
+	INSERT INTO clients(id,name,enabled,ips,all_groups,group_ids,created) VALUES(1,'test',1,'["203.0.113.5"]',0,'[3,5,15]',1);
+	INSERT INTO settings(key,value) VALUES('cdn','{"profiles":{"xbox-pilot":{"rollout_mode":"active"}}}'),('general','{"whitelist":true}');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		d, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var version, oldConfig int
+		if err := d.R.QueryRow("SELECT MAX(v) FROM schema_version").Scan(&version); err != nil || version != 6 {
+			t.Fatalf("schema: %d %v", version, err)
+		}
+		if err := d.R.QueryRow("SELECT count(*) FROM settings WHERE key='cdn'").Scan(&oldConfig); err != nil || oldConfig != 0 {
+			t.Fatalf("obsolete config: %d %v", oldConfig, err)
+		}
+		l7, err := d.Group(3)
+		if err != nil || !l7.Enabled || l7.Layer != "L7" || l7.L7IngressIPv4 != "203.0.113.2" || l7.Position != 1 {
+			t.Fatalf("L7 changed: %+v %v", l7, err)
+		}
+		l4, err := d.Group(5)
+		if err != nil || !l4.Enabled || l4.Layer != "L4" || l4.L4Isolation != "strict" || len(l4.L4Pools) != 1 || len(l4.Ports) != 1 || l4.Ports[0].From != 9339 || l4.Position != 2 {
+			t.Fatalf("L4 changed: %+v %v", l4, err)
+		}
+		for _, tc := range []struct {
+			id           int64
+			name, domain string
+		}{{15, "[retired] Xbox Pilot", "assets1.xboxlive.com"}, {16, "[retired] Disabled Pilot", "tlu.dl.delivery.mp.microsoft.com"}} {
+			g, err := d.Group(tc.id)
+			if err != nil || g.Enabled || g.Layer != "L7" || g.Name != tc.name || len(g.Domains) != 1 || g.Domains[0] != tc.domain {
+				t.Fatalf("retired group unsafe: %+v %v", g, err)
+			}
+		}
+		var groups, general string
+		if err := d.R.QueryRow("SELECT group_ids FROM clients WHERE id=1").Scan(&groups); err != nil || groups != "[3,5,15]" {
+			t.Fatalf("client changed: %q %v", groups, err)
+		}
+		if err := d.R.QueryRow("SELECT value FROM settings WHERE key='general'").Scan(&general); err != nil || general != `{"whitelist":true}` {
+			t.Fatalf("settings changed: %q %v", general, err)
+		}
+		d.Close()
+	}
 }

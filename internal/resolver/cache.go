@@ -19,14 +19,13 @@ import (
 type Partition string
 
 const (
-	PartDirect    Partition = "direct"
-	PartDirectCDN Partition = "direct_cdn"
-	PartEngine    Partition = "engine"
-	PartNegative  Partition = "negative"
-	PartError     Partition = "error"
+	PartDirect   Partition = "direct"
+	PartEngine   Partition = "engine"
+	PartNegative Partition = "negative"
+	PartError    Partition = "error"
 )
 
-var allPartitions = []Partition{PartDirect, PartDirectCDN, PartEngine, PartNegative, PartError}
+var allPartitions = []Partition{PartDirect, PartEngine, PartNegative, PartError}
 
 // CacheMode selects the active cache engine for controlled rollback without restart.
 const (
@@ -52,7 +51,7 @@ const (
 //   - Real upstream TTL is NEVER inflated (only optionally clamped down to MaxTTL).
 //   - Negative cache follows RFC 2308 (requires SOA; no arbitrary TTL without SOA).
 //   - Error cache follows RFC 9520 (short-lived <= 15s, separate partition).
-//   - Serve-Stale is OFF by default and ALWAYS forbidden for direct_cdn, negative, error and sensitive paths.
+//   - Serve-Stale is OFF by default and ALWAYS forbidden for negative, error and sensitive paths.
 //   - ECS is OFF by default (privacy).
 type CachePolicy struct {
 	Mode         string `json:"mode"`          // "safe", "legacy", "off"
@@ -60,7 +59,7 @@ type CachePolicy struct {
 	MaxTTL       uint32 `json:"max_ttl"`       // upper clamp only (default 3600); never raises real TTL
 	NegMaxTTL    uint32 `json:"neg_max_ttl"`   // upper clamp for RFC 2308 SOA negative cache (default 60)
 	ErrorTTL     uint32 `json:"error_ttl"`     // RFC 9520 short-lived upstream failure cache (default 5, max 15)
-	StaleEnabled bool   `json:"stale_enabled"` // default false; forbidden on direct_cdn/negative/error/sensitive
+	StaleEnabled bool   `json:"stale_enabled"` // default false; forbidden on negative/error/sensitive
 	StaleMaxAge  uint32 `json:"stale_max_age"` // seconds past expiry allowed when StaleEnabled (default 0, max 300)
 	StaleTTL     uint32 `json:"stale_ttl"`     // TTL served on stale hit (default 15, max 30)
 	ECSEnabled   bool   `json:"ecs_enabled"`   // default false: do not emit client subnet to external upstreams
@@ -447,11 +446,10 @@ func NewSafeCache(policy CachePolicy) *SafeCache {
 		total = 160
 	}
 	quotas := map[Partition]int{
-		PartDirect:    total * 50 / 100,
-		PartDirectCDN: total * 10 / 100,
-		PartEngine:    total * 15 / 100,
-		PartNegative:  total * 15 / 100,
-		PartError:     total * 10 / 100,
+		PartDirect:   total * 60 / 100,
+		PartEngine:   total * 15 / 100,
+		PartNegative: total * 15 / 100,
+		PartError:    total * 10 / 100,
 	}
 	sc := &SafeCache{
 		policy: policy,
@@ -511,14 +509,14 @@ func (sc *SafeCache) Len() int {
 	return n
 }
 
-// allowStaleFor enforces that Serve-Stale is NEVER permitted on direct_cdn, negative, error
+// allowStaleFor enforces that Serve-Stale is NEVER permitted on negative, error
 // or explicitly sensitive paths.
 func allowStaleFor(part Partition, policy CachePolicy, disallowStale bool) bool {
 	if disallowStale || !policy.StaleEnabled || policy.StaleMaxAge == 0 {
 		return false
 	}
 	switch part {
-	case PartDirectCDN, PartNegative, PartError:
+	case PartNegative, PartError:
 		return false
 	default:
 		return true
@@ -552,7 +550,7 @@ func cloneWithCountdown(orig *dns.Msg, ageSec uint32, forceTTL uint32) *dns.Msg 
 	return m
 }
 
-// GetPositive looks up a positive entry in part (direct, direct_cdn, engine).
+// GetPositive looks up a positive entry in part (direct, engine).
 func (sc *SafeCache) GetPositive(k CacheKey, disallowStale bool) (msg *dns.Msg, state CacheState, upstreamTTL uint32) {
 	ps := sc.parts[k.Partition]
 	if ps == nil {
@@ -572,7 +570,7 @@ func (sc *SafeCache) GetPositive(k CacheKey, disallowStale bool) (msg *dns.Msg, 
 }
 
 // GetStale looks up an expired positive entry only after upstream failure, strictly honoring
-// the prohibition against serving stale entries for direct_cdn/negative/error/sensitive paths.
+// the prohibition against serving stale entries for negative/error/sensitive paths.
 func (sc *SafeCache) GetStale(k CacheKey, disallowStale bool) (*dns.Msg, bool) {
 	policy := sc.Policy()
 	if !allowStaleFor(k.Partition, policy, disallowStale) {

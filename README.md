@@ -1,4 +1,7 @@
 <p align="center">
+
+> **اصلاحیه v0.4.3 (2026-12-25):** مرحله آزمایشی Direct CDN به‌دلیل عدم اثبات بهبود دانلود از سورس، API، پنل و ابزار پروب حذف شد. مسیر عادی DNS و گروه‌های L4/L7 مستقل حفظ شدند. [گزارش بازگردانی](docs/ROLLBACK-DIRECT-CDN-FA.md).
+
   <img src="web/static/logo.svg" alt="" width="88">
 </p>
 
@@ -193,7 +196,7 @@ This branch (`staging/cache-cdn-v1`) aligns the codebase with the deployed `v0.2
 
 - [Service Catalog & Group Registry (FA)](docs/CATALOG-FA.md)
 - [4-Phase Architecture Roadmap (FA)](docs/ARCHITECTURE-ROADMAP-FA.md)
-- [Cache & Direct CDN Audit (FA)](docs/CACHE-CDN-AUDIT-FA.md)
+- [Cache & historical CDN audit (FA)](docs/CACHE-CDN-AUDIT-FA.md)
 - [Unified L7 Ingress Guide (FA)](docs/L7-INGRESS-FA.md)
 
 ## License

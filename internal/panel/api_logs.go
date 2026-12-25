@@ -35,6 +35,7 @@ type queryOut struct {
 }
 
 func qOut(q logs.Query) queryOut {
+	q.Layer = logs.NormalizeLayer(q.Layer)
 	t := dns.TypeToString[q.Type]
 	if t == "" {
 		t = strconv.Itoa(int(q.Type))

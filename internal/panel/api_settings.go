@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Sir-MmD/dns-ui/internal/cdn"
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
@@ -57,7 +56,6 @@ func (w *webServer) getSettings(rw http.ResponseWriter, r *http.Request) {
 		"ssl":       ssl,
 		"cert":      w.p.certInfo(),
 		"dns":       config.LoadDNS(w.p.DB),
-		"cdn":       config.LoadCDN(w.p.DB),
 		"geo":       config.LoadGeo(w.p.DB),
 		"telegram":  tg,
 		"api":       config.LoadAPI(w.p.DB),
@@ -271,69 +269,6 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			w.restart() // DoH lives on the web server
 		}
 		w.audit(r, "change", "Settings changed", "DNS server", "saved")
-	case config.KeyCDN:
-		var v cdn.Config
-		if err := json.Unmarshal(body, &v); err != nil {
-			fail(err.Error())
-			return
-		}
-		if v.Profiles == nil {
-			v = config.LoadCDN(w.p.DB)
-		}
-		clean := cdn.Config{Profiles: map[string]cdn.Profile{}}
-		for name, p := range v.Profiles {
-			if p.Name == "" {
-				p.Name = name
-			}
-			switch strings.ToLower(strings.TrimSpace(p.RolloutMode)) {
-			case "", cdn.RolloutOff, cdn.RolloutShadow, cdn.RolloutActive:
-			default:
-				fail("rollout_mode must be off, shadow or active")
-				return
-			}
-			p = p.Normalize()
-			if p.Name == "" {
-				fail("CDN profile name cannot be empty")
-				return
-			}
-			if strings.ContainsAny(p.Name, " \t\r\n") {
-				fail("CDN profile name cannot contain spaces")
-				return
-			}
-			clean.Profiles[p.Name] = p
-		}
-		if groups, err := w.p.DB.Groups(); err == nil {
-			for _, g := range groups {
-				if g.Layer == "DIRECT_CDN" && g.CDNProfile != "" {
-					if _, ok := clean.Profiles[strings.ToLower(strings.TrimSpace(g.CDNProfile))]; !ok {
-						fail(fmt.Sprintf("CDN profile %q is used by DNS group %q", g.CDNProfile, g.Name))
-						return
-					}
-				}
-			}
-		}
-		if err := w.p.DB.PutJSON(config.KeyCDN, clean); err != nil {
-			writeErr(rw, 500, err.Error())
-			return
-		}
-		if w.p.CDN != nil {
-			w.p.CDN.UpdateConfig(clean)
-		}
-		if w.p.DNS != nil && w.p.DNS.Resolver() != nil {
-			_ = w.p.DNS.Resolver().FlushCache(string(resolver.PartDirectCDN))
-		}
-		w.p.Rebuild()
-		var summary []string
-		for name, p := range clean.Profiles {
-			summary = append(summary, name+"="+p.RolloutMode)
-		}
-		sort.Strings(summary)
-		details := "Direct CDN"
-		if len(summary) > 0 {
-			details += ": " + strings.Join(summary, ", ")
-		}
-		w.audit(r, "change", "Settings changed", details, "saved")
-		out["cdn"] = clean
 	case config.KeyGeo:
 		v := config.LoadGeo(w.p.DB)
 		if err := json.Unmarshal(body, &v); err != nil {
