@@ -256,6 +256,9 @@ func (w *webServer) routes() []route {
 				p("ttl", "body", "integer", false, "TTL of forwarded answers in seconds (1 to 86400)"),
 			}, `{"upstreams": ["https://1.1.1.1/dns-query", "tls://8.8.8.8"], "cache": true, "ttl": 60}`),
 		section("geo", "Geo file settings", "", []param{p("interval_h", "body", "integer", false, "hours between update checks, 0 for never")}, `{"interval_h": 24}`),
+		section("cdn", "Direct CDN profiles", "Client-network Direct CDN profiles (off, shadow or active). Downloads stay direct with zero proxy usage and fall back to normal DNS.",
+			[]param{p("profiles", "body", "object", true, `map of profile name to {"network_profile": "pilot-ir", "rollout_mode": "off|shadow|active", "max_ttl": 60, "evidence_ttl": 600, "min_throughput_mbps": 2.0, "max_stall_pct": 20.0, "suppress_aaaa": false, "suppress_https_svcb": false}`)},
+			`{"profiles": {"xbox-pilot": {"name": "xbox-pilot", "network_profile": "pilot-ir", "rollout_mode": "shadow", "max_ttl": 60, "evidence_ttl": 600, "min_throughput_mbps": 2.0, "max_stall_pct": 20.0}}}`),
 		section("telegram", "Telegram", "Alerts and backups through a Telegram bot. POST /telegram/test checks them.",
 			[]param{
 				p("enabled", "body", "boolean", false, ""), p("token", "body", "string", false, "bot token (secret)"), p("chat_id", "body", "string", false, "admin chat ID"),
@@ -278,6 +281,14 @@ func (w *webServer) routes() []route {
 			Desc:   "Atomically invalidates and clears one Safe Cache partition (direct, direct_cdn, engine, negative, error) or all partitions.",
 			Params: []param{p("partition", "body", "string", false, "all (default), direct, direct_cdn, engine, negative or error")},
 			Body:   `{"partition": "all"}`, Returns: `{"ok": true, "partition": "all", "cache_stats": {...}}`, h: w.dnsCacheFlush},
+		{Method: "GET", Path: "/cdn/health", Group: "DNS server", Title: "Direct CDN health and shadow decisions", Auth: admin,
+			Desc:    "Current client-network health evidence, counters, and recent shadow/active Direct CDN decisions (privacy-safe).",
+			Returns: `{"stats": {"active_served": 0, "shadow_evaluated": 12, "fallback_direct": 12}, "profiles": {}, "health": [], "decisions": []}`, h: w.cdnHealth},
+		{Method: "POST", Path: "/cdn/probes/report", Group: "DNS server", Title: "Report client-network CDN probe samples", Auth: admin,
+			Desc:   "Ingests real download throughput, stall percentage, and TCP connectivity samples measured from the client network (rejects Germany/proxy egress vantage).",
+			Params: []param{p("samples", "body", "object[]", false, "batch of ProbeSample objects (or send a single ProbeSample object directly)")},
+			Body:   `{"samples": [{"network_profile": "pilot-ir", "vantage": "client-ir-isp", "domain": "assets1.xboxlive.com", "ip": "20.112.52.29", "port": 80, "proto": "http", "connect_ok": true, "connect_ms": 102, "throughput_mbps": 58.4, "stall_pct": 0, "sample_bytes": 1048576}]}`,
+			Returns: `{"ok": true, "accepted": 1, "rejected": 0}`, h: w.cdnProbeReport},
 
 		// ---- SSL, geo files, backup, Telegram ----
 		{Method: "POST", Path: "/ssl/obtain", Group: "Settings", Title: "Get the certificate", Auth: admin, Desc: "Gets a Let's Encrypt certificate (or loads the custom files) with the SSL settings. Takes up to 3 minutes. reload: the panel moved to https.",

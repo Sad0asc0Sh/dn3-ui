@@ -94,5 +94,15 @@ func TestBaselineMigrationsFreshAndUpgrade(t *testing.T) {
 		if err != nil || got.L7IngressIPv4 != "87.107.128.233" {
 			t.Fatalf("read v3 group=%+v err=%v", got, err)
 		}
+
+		// Migration #4: DIRECT_CDN group with cdn_profile persists cleanly alongside existing groups.
+		gCDN := &Group{Name: "Xbox Download Direct CDN", Enabled: true, Layer: "DIRECT_CDN", NodeID: 1, CDNProfile: "xbox-pilot", Domains: []string{"assets1.xboxlive.com"}}
+		if err := d.SaveGroup(gCDN); err != nil {
+			t.Fatalf("save v4 DIRECT_CDN group failed: %v", err)
+		}
+		gotCDN, err := d.Group(gCDN.ID)
+		if err != nil || gotCDN.Layer != "DIRECT_CDN" || gotCDN.CDNProfile != "xbox-pilot" {
+			t.Fatalf("read v4 DIRECT_CDN group=%+v err=%v", gotCDN, err)
+		}
 	})
 }

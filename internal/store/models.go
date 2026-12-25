@@ -35,10 +35,11 @@ type Group struct {
 	Position      int      `json:"position"`
 	Domains       []string `json:"domains"`
 	Geosite       []string `json:"geosite"`
-	Layer         string   `json:"layer"` // L7 or L4
+	Layer         string   `json:"layer"` // L7, L4 or DIRECT_CDN
 	NodeID        int64    `json:"node_id"`
 	PoolIP        string   `json:"pool_ip"`
 	L7IngressIPv4 string   `json:"l7_ingress_ipv4"`
+	CDNProfile    string   `json:"cdn_profile"`
 	PoolAuto      bool     `json:"pool_auto"`
 	Ports         []Port   `json:"ports"`
 	Created       int64    `json:"created"`
@@ -193,13 +194,13 @@ func (d *DB) DeleteNode(id int64) error {
 
 // ---- groups ----
 
-const groupCols = `id,name,enabled,position,domains,geosite,layer,node_id,pool_ip,pool_auto,ports,created,updated,l7_ingress_ipv4`
+const groupCols = `id,name,enabled,position,domains,geosite,layer,node_id,pool_ip,pool_auto,ports,created,updated,l7_ingress_ipv4,cdn_profile`
 
 func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	var g Group
 	var en, auto int
 	var doms, geo, ports string
-	if err := sc.Scan(&g.ID, &g.Name, &en, &g.Position, &doms, &geo, &g.Layer, &g.NodeID, &g.PoolIP, &auto, &ports, &g.Created, &g.Updated, &g.L7IngressIPv4); err != nil {
+	if err := sc.Scan(&g.ID, &g.Name, &en, &g.Position, &doms, &geo, &g.Layer, &g.NodeID, &g.PoolIP, &auto, &ports, &g.Created, &g.Updated, &g.L7IngressIPv4, &g.CDNProfile); err != nil {
 		return nil, err
 	}
 	g.Enabled, g.PoolAuto = en == 1, auto == 1
@@ -250,16 +251,16 @@ func (d *DB) SaveGroup(g *Group) error {
 		if g.Position == 0 {
 			d.R.QueryRow(`SELECT COALESCE(MAX(position),0)+1 FROM groups`).Scan(&g.Position)
 		}
-		res, err := d.W.Exec(`INSERT INTO groups(name,enabled,position,domains,geosite,layer,node_id,pool_ip,pool_auto,ports,created,updated,l7_ingress_ipv4) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.Created, g.Updated, g.L7IngressIPv4)
+		res, err := d.W.Exec(`INSERT INTO groups(name,enabled,position,domains,geosite,layer,node_id,pool_ip,pool_auto,ports,created,updated,l7_ingress_ipv4,cdn_profile) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.Created, g.Updated, g.L7IngressIPv4, g.CDNProfile)
 		if err != nil {
 			return err
 		}
 		g.ID, _ = res.LastInsertId()
 		return nil
 	}
-	_, err := d.W.Exec(`UPDATE groups SET name=?,enabled=?,position=?,domains=?,geosite=?,layer=?,node_id=?,pool_ip=?,pool_auto=?,ports=?,updated=?,l7_ingress_ipv4=? WHERE id=?`,
-		g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.Updated, g.L7IngressIPv4, g.ID)
+	_, err := d.W.Exec(`UPDATE groups SET name=?,enabled=?,position=?,domains=?,geosite=?,layer=?,node_id=?,pool_ip=?,pool_auto=?,ports=?,updated=?,l7_ingress_ipv4=?,cdn_profile=? WHERE id=?`,
+		g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.Updated, g.L7IngressIPv4, g.CDNProfile, g.ID)
 	return err
 }
 

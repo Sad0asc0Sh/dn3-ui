@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/cdn"
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
@@ -56,6 +57,7 @@ func (w *webServer) getSettings(rw http.ResponseWriter, r *http.Request) {
 		"ssl":       ssl,
 		"cert":      w.p.certInfo(),
 		"dns":       config.LoadDNS(w.p.DB),
+		"cdn":       config.LoadCDN(w.p.DB),
 		"geo":       config.LoadGeo(w.p.DB),
 		"telegram":  tg,
 		"api":       config.LoadAPI(w.p.DB),
@@ -269,6 +271,39 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			w.restart() // DoH lives on the web server
 		}
 		w.audit(r, "change", "Settings changed", "DNS server", "saved")
+	case config.KeyCDN:
+		v := config.LoadCDN(w.p.DB)
+		if err := json.Unmarshal(body, &v); err != nil {
+			fail(err.Error())
+			return
+		}
+		clean := cdn.Config{Profiles: map[string]cdn.Profile{}}
+		for name, p := range v.Profiles {
+			if p.Name == "" {
+				p.Name = name
+			}
+			switch strings.ToLower(strings.TrimSpace(p.RolloutMode)) {
+			case "", cdn.RolloutOff, cdn.RolloutShadow, cdn.RolloutActive:
+			default:
+				fail("rollout_mode must be off, shadow or active")
+				return
+			}
+			p = p.Normalize()
+			if p.Name == "" {
+				fail("CDN profile name cannot be empty")
+				return
+			}
+			clean.Profiles[p.Name] = p
+		}
+		w.p.DB.PutJSON(config.KeyCDN, clean)
+		if w.p.CDN != nil {
+			w.p.CDN.UpdateConfig(clean)
+		}
+		if w.p.DNS != nil && w.p.DNS.Resolver() != nil {
+			_ = w.p.DNS.Resolver().FlushCache(string(resolver.PartDirectCDN))
+		}
+		w.p.Rebuild()
+		w.audit(r, "change", "Settings changed", "Direct CDN profiles", "saved")
 	case config.KeyGeo:
 		v := config.LoadGeo(w.p.DB)
 		if err := json.Unmarshal(body, &v); err != nil {

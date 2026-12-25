@@ -21,18 +21,21 @@ import (
 
 // Layers as stored.
 const (
-	Direct = 0
-	L7     = 1
-	L4     = 2
+	Direct    = 0
+	L7        = 1
+	L4        = 2
+	DirectCDN = 3
 )
 
-// LayerName returns DIRECT, L7 or L4.
+// LayerName returns DIRECT, L7, L4 or DIRECT_CDN.
 func LayerName(l int) string {
 	switch l {
 	case L7:
 		return "L7"
 	case L4:
 		return "L4"
+	case DirectCDN:
+		return "DIRECT_CDN"
 	}
 	return "DIRECT"
 }

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/cdn"
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
@@ -35,6 +36,7 @@ type Panel struct {
 	Logs    *logs.Logs
 	CA      *pki.CA
 	DNS     *dnssrv.Server
+	CDN     *cdn.Selector
 	Engine  *engine.Engine
 	Started time.Time
 
@@ -103,6 +105,8 @@ func (p *Panel) Run(ctx context.Context) error {
 	})
 	defer p.Engine.Close()
 	p.DNS = dnssrv.New(p.Log.With("comp", "dns"), p.Logs, p.Country, mapper{p}, p.Cert)
+	p.CDN = cdn.NewSelector(config.LoadCDN(p.DB))
+	p.DNS.SetCDN(p.CDN)
 	p.nodes = newNodeManager(p)
 	p.Geo.OnChange(func(f *geo.Files) {
 		p.Log.Info("geo files loaded", "comp", "geo", "version", f.Version)

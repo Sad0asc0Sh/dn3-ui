@@ -3,8 +3,9 @@ import { $, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal,
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
   id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; layer: string;
-  node_id: number; l7_ingress_ipv4?: string; pool_ip: string; pool_auto: boolean; ports: Port[]; queries_24h: number;
+  node_id: number; l7_ingress_ipv4?: string; cdn_profile?: string; pool_ip: string; pool_auto: boolean; ports: Port[]; queries_24h: number;
 }
+interface CDNProfile { name: string; network_profile: string; rollout_mode: string }
 interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; pool: string[]; cc: string; joined: boolean }
 interface Clash { row: number; mine: Port; theirs: Port; group: string; pool: string }
 interface Check { ok: boolean; error?: string; pool?: string; pools: { ip: string; groups: number; clashes: Clash[] | null }[]; alt: Record<string, string>; invalid?: number[] }
@@ -15,10 +16,11 @@ const portOk = (r: Port) => { const a = +r.from, b = r.to ? +r.to : a; return a 
 const kind = (d: string) => d.indexOf('regexp:') === 0 ? 're' : d.indexOf('*') > -1 ? 'wild' : 'exact';
 
 start(async () => {
-  let groups: Group[] = [], nodes: Node[] = [], sites: { name: string; rules: number }[] = [];
+  let groups: Group[] = [], nodes: Node[] = [], sites: { name: string; rules: number }[] = [], cdnProfiles: CDNProfile[] = [];
   const nodeOf = (id: number) => nodes.find(n => n.id === id);
 
   function fwdHtml(g: Group): string {
+    if (g.layer === 'DIRECT_CDN') return '<span class="fwd">' + icon('i-route', 'icon-14" style="color:var(--s2)') + 'Direct (no proxy)</span><div class="fwd-sub">Profile: <b>' + esc(g.cdn_profile || '-') + '</b></div>';
     const n = nodeOf(g.node_id);
     let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? (n.local ? 'This server' : n.name) : '?') + '</span>';
     if (g.layer === 'L4') h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
@@ -35,7 +37,7 @@ start(async () => {
     $('rows').innerHTML = list.length ? list.map(([g, i]) => '<tr class="' + (g.enabled ? '' : 'off') + '"><td><label class="switch"><input type="checkbox" data-toggle="' + g.id + '" ' + (g.enabled ? 'checked' : '') + ' aria-label="Enable ' + esc(g.name) + '"><i></i></label></td>'
       + '<td style="white-space:nowrap"><b style="font-weight:600">' + esc(g.name) + '</b></td>'
       + '<td>' + chipsHtml(g) + '</td>'
-      + '<td><span class="tag ' + (g.layer === 'L7' ? 'tag--l7' : 'tag--l4') + '">' + g.layer + '</span></td>'
+      + '<td><span class="tag ' + (g.layer === 'L7' ? 'tag--l7' : g.layer === 'L4' ? 'tag--l4' : 'tag--l7') + '">' + esc(g.layer === 'DIRECT_CDN' ? 'Direct CDN' : g.layer) + '</span></td>'
       + '<td>' + fwdHtml(g) + '</td>'
       + '<td class="r mono">' + short(g.queries_24h) + '</td>'
       + '<td class="r"><button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button><button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
@@ -47,6 +49,7 @@ start(async () => {
   }
   await load();
   get<{ sites: { name: string; rules: number }[] }>('geo/sites').then(r => { sites = r.sites; }).catch(fail);
+  get<{ profiles?: Record<string, CDNProfile> }>('cdn/health').then(r => { cdnProfiles = Object.values(r.profiles || {}); }).catch(() => { /* optional */ });
   $('q').addEventListener('input', draw);
 
   // ---- editor ----
@@ -85,8 +88,18 @@ start(async () => {
 
   function drawLayer() {
     $('f-layer').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-v') === layer));
-    $('i-l7').hidden = layer !== 'L7'; $('i-l4').hidden = layer !== 'L4';
+    $('i-l7').hidden = layer !== 'L7'; $('i-l4').hidden = layer !== 'L4'; $('i-cdn').hidden = layer !== 'DIRECT_CDN';
+    $('r-fwd').hidden = layer === 'DIRECT_CDN'; $('r-cdn').hidden = layer !== 'DIRECT_CDN';
     $('r-ingress').hidden = layer !== 'L7'; $('r-ports').hidden = layer !== 'L4'; $('r-pool').hidden = layer !== 'L4';
+    if (layer === 'DIRECT_CDN') {
+      const curP = sel('f-cdn').value;
+      sel('f-cdn').innerHTML = cdnProfiles.length
+        ? cdnProfiles.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + ' (' + esc(p.rollout_mode) + ' · ' + esc(p.network_profile) + ')</option>').join('')
+        : '<option value="xbox-pilot">xbox-pilot</option>';
+      if (curP && cdnProfiles.some(p => p.name === curP)) sel('f-cdn').value = curP;
+      checkL4();
+      return;
+    }
     const cur = +sel('f-fwd').value;
     const usable = (n: Node) => n.enabled && (layer === 'L7' ? n.l7 : n.l4 && n.pool.length > 0);
     sel('f-fwd').innerHTML = nodes.map(n => {
@@ -176,6 +189,8 @@ start(async () => {
     ports = g && g.ports.length ? g.ports.map(r => ({ proto: r.proto, from: r.from, to: r.to || '' })) : [{ proto: 'udp', from: '', to: '' }];
     layer = g ? g.layer : 'L7';
     $<HTMLInputElement>('f-ingress').value = g?.l7_ingress_ipv4 || '';
+    sel('f-cdn').innerHTML = g?.cdn_profile ? '<option value="' + esc(g.cdn_profile) + '">' + esc(g.cdn_profile) + '</option>' : '';
+    if (g?.cdn_profile) sel('f-cdn').value = g.cdn_profile;
     poolPick = g && g.layer === 'L4' && !g.pool_auto && g.pool_ip ? g.pool_ip : 'auto';
     $<HTMLInputElement>('f-geo-q').value = ''; $<HTMLInputElement>('f-dom-q').value = '';
     sel('f-fwd').innerHTML = g ? '<option value="' + g.node_id + '"></option>' : '';
@@ -187,7 +202,10 @@ start(async () => {
     const pend = $<HTMLInputElement>('f-dom-q'); if (pend.value.trim()) pend.dispatchEvent(new Event('blur'));
     const body = {
       name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, layer,
-      node_id: +sel('f-fwd').value, l7_ingress_ipv4: layer === 'L7' ? $<HTMLInputElement>('f-ingress').value.trim() : '', pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
+      node_id: layer === 'DIRECT_CDN' ? 0 : +sel('f-fwd').value,
+      l7_ingress_ipv4: layer === 'L7' ? $<HTMLInputElement>('f-ingress').value.trim() : '',
+      cdn_profile: layer === 'DIRECT_CDN' ? sel('f-cdn').value : '',
+      pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
       ports: layer === 'L4' ? ports.filter(portOk).map(p => ({ proto: p.proto, from: +p.from, to: +(p.to || 0) })) : [],
     };
     try {

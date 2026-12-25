@@ -84,10 +84,22 @@ func (p *Panel) Rebuild() {
 		t.Addr6, _ = netip.ParseAddr(n.Addr6)
 		pol.Targets[n.ID] = t
 	}
+	if p.CDN != nil {
+		p.CDN.UpdateConfig(config.LoadCDN(p.DB))
+	}
 	var mg []match.Group
 	for _, g := range s.groups {
+		if !g.Enabled {
+			continue
+		}
+		if g.Layer == "DIRECT_CDN" {
+			r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.DirectCDN, CDNProfile: g.CDNProfile}
+			pol.Groups[g.ID] = r
+			mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
+			continue
+		}
 		n := nodeByID[g.NodeID]
-		if !g.Enabled || n == nil || !n.Enabled {
+		if n == nil || !n.Enabled {
 			continue
 		}
 		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID}
@@ -153,7 +165,8 @@ func (p *Panel) Rebuild() {
 			cfg.Trusted = trusted
 		}
 		for _, g := range s.groups {
-			if g.NodeID != n.ID || !g.Enabled {
+			// Hard zero-proxy guarantee: DIRECT_CDN groups are NEVER pushed to proxy engines.
+			if g.Layer == "DIRECT_CDN" || g.NodeID != n.ID || !g.Enabled {
 				continue
 			}
 			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, L7IngressIPv4: g.L7IngressIPv4})

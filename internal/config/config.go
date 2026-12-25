@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Sir-MmD/dns-ui/internal/cdn"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -133,6 +134,7 @@ const (
 	KeyGeneral  = "general"
 	KeySSL      = "ssl"
 	KeyDNS      = "dns"
+	KeyCDN      = "cdn"
 	KeyGeo      = "geo"
 	KeyTelegram = "telegram"
 	KeyAPI      = "api"
@@ -186,6 +188,21 @@ func LoadAPI(db *store.DB) API {
 func LoadUpdate(db *store.DB) Update {
 	v := DefaultUpdate()
 	db.GetJSON(KeyUpdate, &v)
+	return v
+}
+
+func LoadCDN(db *store.DB) cdn.Config {
+	v := cdn.DefaultConfig()
+	db.GetJSON(KeyCDN, &v)
+	if v.Profiles == nil {
+		v.Profiles = map[string]cdn.Profile{}
+	}
+	for k, p := range v.Profiles {
+		if p.Name == "" {
+			p.Name = k
+		}
+		v.Profiles[k] = p.Normalize()
+	}
 	return v
 }
 

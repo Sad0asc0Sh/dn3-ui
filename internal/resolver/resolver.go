@@ -543,6 +543,54 @@ func stripECS(m *dns.Msg) {
 	o.Option = kept
 }
 
+// ProbeAlternateUpstreams queries configured healthy upstreams for additional legitimate RRset
+// answers of the exact question q (without sending client subnet data when ECSEnabled=false).
+// Used exclusively by Direct CDN when the primary upstream returned only known-unhealthy IPs.
+func (r *Resolver) ProbeAlternateUpstreams(ctx context.Context, q *dns.Msg) []*dns.Msg {
+	if q == nil || len(q.Question) != 1 {
+		return nil
+	}
+	st := r.state.Load()
+	if st == nil || len(st.ups) <= 1 {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	outQ := q.Copy()
+	outQ.RecursionDesired = true
+	if outQ.IsEdns0() == nil {
+		outQ.SetEdns0(1232, false)
+	}
+	if !st.policy.ECSEnabled {
+		stripECS(outQ)
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var replies []*dns.Msg
+	for _, u := range st.ups {
+		if u.down() {
+			continue
+		}
+		wg.Add(1)
+		go func(up *Upstream) {
+			defer wg.Done()
+			cq := outQ.Copy()
+			cq.Id = dns.Id()
+			m, err := r.callOne(pctx, up, cq)
+			if err != nil || m == nil || m.Truncated || m.Rcode != dns.RcodeSuccess || !responseMatchesQuestion(q, m) {
+				return
+			}
+			mu.Lock()
+			replies = append(replies, m)
+			mu.Unlock()
+		}(u)
+	}
+	wg.Wait()
+	return replies
+}
+
 func (r *Resolver) callOne(ctx context.Context, u *Upstream, q *dns.Msg) (*dns.Msg, error) {
 	if r.exchangeFn != nil {
 		return r.exchangeFn(ctx, u, q)

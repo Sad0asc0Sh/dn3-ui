@@ -21,6 +21,7 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/Sir-MmD/dns-ui/internal/cdn"
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
@@ -42,6 +43,7 @@ type Server struct {
 	mapper   Mapper
 	policy   atomic.Pointer[Policy]
 	resolver atomic.Pointer[resolver.Resolver]
+	cdn      atomic.Pointer[cdn.Selector]
 	certs    func() *tls.Certificate
 
 	mu      sync.Mutex
@@ -103,6 +105,12 @@ func (s *Server) SetResolver(r *resolver.Resolver) { s.resolver.Store(r) }
 
 // Resolver returns the resolver in use.
 func (s *Server) Resolver() *resolver.Resolver { return s.resolver.Load() }
+
+// SetCDN attaches or swaps the Direct CDN selector live.
+func (s *Server) SetCDN(sel *cdn.Selector) { s.cdn.Store(sel) }
+
+// CDN returns the Direct CDN selector in use, if any.
+func (s *Server) CDN() *cdn.Selector { return s.cdn.Load() }
 
 // Running reports whether the listeners are up and since when.
 func (s *Server) Running() (bool, time.Time, []ListenerStatus) {
@@ -410,6 +418,22 @@ func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 // group answers a name that belongs to a DNS group. handled=false sends it upstream.
 func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query) (*dns.Msg, bool) {
 	q := r.Question[0]
+	if g.Layer == logs.DirectCDN {
+		sel := s.cdn.Load()
+		if sel == nil {
+			return nil, false
+		}
+		reply, handled, cached, _ := sel.Resolve(ctx, s.resolver.Load(), g.CDNProfile, r)
+		if !handled || reply == nil {
+			return nil, false
+		}
+		reply.RecursionAvailable = true
+		e.GroupID, e.NodeID, e.Layer = g.ID, 0, logs.DirectCDN
+		e.Cache = cached
+		e.Rcode = reply.Rcode
+		e.Answer = firstAnswer(reply)
+		return reply, true
+	}
 	t := p.Targets[g.NodeID]
 	if t == nil {
 		return nil, false

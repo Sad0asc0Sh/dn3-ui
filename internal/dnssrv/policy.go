@@ -20,10 +20,11 @@ type Target struct {
 type GroupRule struct {
 	ID            int64
 	Name          string
-	Layer         int // logs.L7 or logs.L4
+	Layer         int // logs.L7, logs.L4 or logs.DirectCDN
 	NodeID        int64
 	Pool          netip.Addr
 	L7IngressIPv4 netip.Addr
+	CDNProfile    string
 }
 
 // ClientRule is a compiled whitelist client.

@@ -59,6 +59,8 @@ func layer(v string) (any, bool) {
 		return L7, true
 	case "L4":
 		return L4, true
+	case "DIRECT_CDN":
+		return DirectCDN, true
 	case "DIRECT":
 		return Direct, true
 	}
@@ -494,7 +496,7 @@ func (l *Logs) SummaryOf(kindName string, f Filter, scan int) (Summary, error) {
 			s.N++
 			ccs[cc] = true
 			if k.prefix == "dns" {
-				if n, _ := a.(int64); n != Direct {
+				if n, _ := a.(int64); n == L7 || n == L4 {
 					s.Proxied++
 				}
 				ms = append(ms, int(b))
