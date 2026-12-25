@@ -196,7 +196,7 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 		return err
 	}
 	p.Log.Info("backup restored, restarting", "comp", "panel")
-	p.requestRestart()
+	p.requestRestartAfter(500 * time.Millisecond)
 	return nil
 }
 

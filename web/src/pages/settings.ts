@@ -1,4 +1,4 @@
-import { $, ago, bytes, closeModals, confirmBox, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { $, ApiError, ago, bytes, closeModals, confirmBox, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
@@ -229,8 +229,43 @@ start(async () => {
   });
 
   // ---- update ----
+  interface UpdateJob { running: boolean; step?: string; target?: string; error?: string; started_at?: number }
+  interface UpdateResp { current: string; built?: string; settings: Settings['update']; available: boolean; docker?: boolean; error?: string; job?: UpdateJob }
   let docker = false;
+  let currentVersion = '';
+  const UPDATE_STEPS = ['backup', 'download', 'verify', 'restart'];
+  const isTransientStatus = (s: number) => s === 502 || s === 503 || s === 504 || (s >= 520 && s <= 526);
+  const isTransientErr = (e: unknown) => !(e instanceof ApiError) || isTransientStatus(e.status);
+  function renderUpdateSteps(step: string) {
+    const steps = document.querySelectorAll('#upd-steps li');
+    if (step === 'done') { steps.forEach(s => { s.className = 'done'; }); return; }
+    const idx = UPDATE_STEPS.indexOf(step);
+    steps.forEach((s, i) => {
+      s.className = idx < 0 ? '' : i < idx ? 'done' : i === idx ? 'now' : '';
+    });
+  }
+  function waitForRestart(initialVersion: string) {
+    renderUpdateSteps('restart');
+    const b = $<HTMLButtonElement>('upd-go');
+    b.disabled = true; b.classList.add('spin'); b.textContent = 'Restarting…';
+    let sawDown = false;
+    const poll = async () => {
+      try {
+        const s = await get<{ version: string }>('status');
+        if ((s && s.version && s.version !== initialVersion) || sawDown) {
+          renderUpdateSteps('done');
+          location.reload();
+          return;
+        }
+      } catch {
+        sawDown = true;
+      }
+      setTimeout(poll, 2000);
+    };
+    setTimeout(poll, 2000);
+  }
   function fillUpdate(u: Settings['update'], available: boolean, current: string, built?: string) {
+    currentVersion = current;
     $('up-cur').textContent = current; $('up-built').textContent = built ? 'built ' + built.slice(0, 10) : '';
     $('up-arrow').hidden = $('up-av').hidden = !available;
     $('up-go').hidden = !available || docker; // a container is updated by pulling the image
@@ -244,27 +279,72 @@ start(async () => {
     $('up-last').textContent = u.last_check ? 'Last checked ' + ago(u.last_check) + '.' + (available ? '' : ' ' + current + ' is the newest.') : 'Not checked yet.';
     inp('up-nodes').checked = u.nodes_too; inp('up-daily').checked = u.check_daily;
   }
-  get('update').then(r => { docker = !!r.docker; fillUpdate(r.settings, r.available, r.current, r.built); }).catch(fail);
+  get<UpdateResp>('update').then(r => { docker = !!r.docker; fillUpdate(r.settings, r.available, r.current, r.built); }).catch(fail);
   const saveUpd = () => put('settings/update', { nodes_too: inp('up-nodes').checked, check_daily: inp('up-daily').checked }).catch(fail);
   inp('up-nodes').addEventListener('change', saveUpd); inp('up-daily').addEventListener('change', saveUpd);
   $('upd-check').addEventListener('click', async () => {
     const b = $('upd-check'); b.classList.add('spin');
-    try { const r = await post('update/check'); fillUpdate(r.settings, r.available, r.current); if (r.error) toast(r.error, 'err'); refreshStatus(); }
+    try { const r = await post<UpdateResp>('update/check'); fillUpdate(r.settings, r.available, r.current); if (r.error) toast(r.error, 'err'); refreshStatus(); }
     catch (e) { fail(e); } finally { b.classList.remove('spin'); }
   });
   $('up-go').addEventListener('click', () => { $('upd-ask').hidden = false; $('upd-steps').hidden = true; openModal('m-update'); });
   $('upd-go').addEventListener('click', async () => {
-    const b = $<HTMLButtonElement>('upd-go'), steps = document.querySelectorAll('#upd-steps li');
+    const b = $<HTMLButtonElement>('upd-go');
+    const initialVersion = currentVersion;
+    const resetBtn = () => { b.disabled = false; b.classList.remove('spin'); b.textContent = 'Update now'; renderUpdateSteps(''); };
     $('upd-ask').hidden = true; $('upd-steps').hidden = false; b.disabled = true; b.classList.add('spin'); b.textContent = 'Updating…';
-    steps.forEach((s, i) => { s.className = i === 0 ? 'now' : ''; });
+    renderUpdateSteps('backup');
     try {
       await post('update/apply');
-      steps.forEach(s => { s.className = 'done'; });
-      b.textContent = 'Restarting…';
-      const wait = async () => { try { await get('status'); location.reload(); } catch { setTimeout(wait, 2000); } };
-      setTimeout(wait, 4000);
-    } catch (e) { fail(e); b.disabled = false; b.textContent = 'Update now'; steps.forEach(s => { s.className = ''; }); }
-    finally { b.classList.remove('spin'); }
+    } catch (e) {
+      fail(e); resetBtn(); return;
+    }
+    let lastStep = 'backup';
+    let transientFails = 0;
+    const pollJob = async () => {
+      try {
+        const r = await get<UpdateResp>('update');
+        transientFails = 0;
+        const job = r.job;
+        if (job && job.step && job.step !== 'error') {
+          lastStep = job.step;
+          renderUpdateSteps(job.step);
+        }
+        if (job && job.step === 'restart') {
+          waitForRestart(initialVersion);
+          return;
+        }
+        if (job && !job.running && job.error) {
+          toast(job.error, 'err');
+          resetBtn();
+          return;
+        }
+        if ((!job || !job.running) && r.current && r.current !== initialVersion) {
+          renderUpdateSteps('done');
+          location.reload();
+          return;
+        }
+        if (!job || !job.running) {
+          waitForRestart(initialVersion);
+          return;
+        }
+        setTimeout(pollJob, 1200);
+      } catch (e) {
+        if (isTransientErr(e)) {
+          if (lastStep === 'verify' || lastStep === 'restart') {
+            waitForRestart(initialVersion);
+            return;
+          }
+          if (++transientFails <= 30) {
+            setTimeout(pollJob, 1200);
+            return;
+          }
+        }
+        fail(e);
+        resetBtn();
+      }
+    };
+    setTimeout(pollJob, 1200);
   });
 
   // ---- account ----

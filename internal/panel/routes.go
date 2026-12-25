@@ -321,9 +321,9 @@ func (w *webServer) routes() []route {
 		{Method: "DELETE", Path: "/tokens/{id}", Group: "API tokens", Title: "Revoke a token", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteToken},
 
 		// ---- update ----
-		{Method: "GET", Path: "/update", Group: "Update", Title: "Update state", Auth: admin, Returns: `{"current": "v0.2.0", "built": "2026-12-06T10:37:07Z", "settings": {"nodes_too": true, "check_daily": true, "last_check": 1796556000, "latest": "v0.2.1", "latest_date": "2026-12-10", "notes": ["..."]}, "available": true, "docker": false}`, h: w.updateInfo},
+		{Method: "GET", Path: "/update", Group: "Update", Title: "Update state", Auth: admin, Returns: `{"current": "v0.2.0", "built": "2026-12-06T10:37:07Z", "settings": {"nodes_too": true, "check_daily": true, "last_check": 1796556000, "latest": "v0.2.1", "latest_date": "2026-12-10", "notes": ["..."]}, "available": true, "docker": false, "job": {"running": false}}`, h: w.updateInfo},
 		{Method: "POST", Path: "/update/check", Group: "Update", Title: "Look for an update", Auth: admin, Desc: "Asks GitHub for the newest release now.", Returns: `{"current": "v0.2.0", "settings": {...}, "available": true}`, h: w.updateCheck},
-		{Method: "POST", Path: "/update/apply", Group: "Update", Title: "Update now", Auth: admin, Desc: "Makes a backup, downloads the new release, checks its SHA-256, swaps the binary and restarts (then the nodes, when nodes_too is on). A panel in Docker answers 409: pull the new image instead.", Returns: `{"ok": true, "steps": ["backup", "download", "verify", "restart"]}`, h: w.updateApply},
+		{Method: "POST", Path: "/update/apply", Group: "Update", Title: "Update now", Auth: admin, Desc: "Starts an asynchronous self-update (backup, download, SHA-256 verification, binary swap and delayed restart; then the nodes, when nodes_too is on). Poll GET /update for job progress. A panel in Docker answers 409: pull the new image instead.", Returns: `{"ok": true, "started": true, "job": {"running": true, "step": "backup", "started_at": 1796556000}}`, h: w.updateApply},
 
 		// ---- account, panel ----
 		{Method: "PUT", Path: "/account", Group: "Account", Title: "Change the account", Auth: admin,

@@ -611,7 +611,7 @@ func (w *webServer) deleteToken(rw http.ResponseWriter, r *http.Request) {
 func (w *webServer) updateInfo(rw http.ResponseWriter, r *http.Request) {
 	u := config.LoadUpdate(w.p.DB)
 	_, avail := w.p.UpdateAvailable()
-	writeJSON(rw, map[string]any{"current": version.Version, "built": version.Built, "settings": u, "available": avail, "docker": version.Docker()})
+	writeJSON(rw, map[string]any{"current": version.Version, "built": version.Built, "settings": u, "available": avail, "docker": version.Docker(), "job": w.p.UpdateStatus()})
 }
 
 func (w *webServer) updateCheck(rw http.ResponseWriter, r *http.Request) {
@@ -627,19 +627,16 @@ func (w *webServer) updateCheck(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) updateApply(rw http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	defer cancel()
-	var steps []string
 	if version.Docker() {
 		writeErr(rw, 409, version.DockerUpdate)
 		return
 	}
-	err := w.p.applyUpdate(ctx, func(s string) { steps = append(steps, s) })
+	st, err := w.p.StartUpdate()
 	if err != nil {
 		writeErr(rw, 502, err.Error())
 		return
 	}
-	writeJSON(rw, map[string]any{"ok": true, "steps": steps})
+	writeJSON(rw, map[string]any{"ok": true, "started": true, "job": st})
 }
 
 func (w *webServer) putAccount(rw http.ResponseWriter, r *http.Request) {

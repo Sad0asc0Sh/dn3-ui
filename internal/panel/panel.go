@@ -53,6 +53,8 @@ type Panel struct {
 	acme     *acmeState
 	restart  chan struct{}
 	m        *metrics
+	updMu    sync.Mutex
+	upd      updateStatus
 }
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
@@ -248,6 +250,16 @@ func (p *Panel) requestRestart() {
 	case p.restart <- struct{}{}:
 	default:
 	}
+}
+
+// requestRestartAfter schedules a process restart after d so in-flight HTTP replies can flush.
+func (p *Panel) requestRestartAfter(d time.Duration) {
+	go func() {
+		if d > 0 {
+			time.Sleep(d)
+		}
+		p.requestRestart()
+	}()
 }
 
 // RestartRequested is signalled when the panel should exit so systemd starts it again.

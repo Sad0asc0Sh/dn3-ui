@@ -25,7 +25,24 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   const text = await r.text();
   let data: any = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
-  if (!r.ok) throw new ApiError(r.status, (data && data.error) || text || r.statusText);
+  if (!r.ok) {
+    let msg = data && data.error ? String(data.error) : '';
+    if (!msg) {
+      const trimmed = text.trim();
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      const isHtml = ct.includes('text/html') || /^<!doctype html\b|^<html\b/i.test(trimmed);
+      if (isHtml) {
+        if (r.status === 502 || r.status === 503 || r.status === 504 || (r.status >= 520 && r.status <= 526)) {
+          msg = `Server temporarily unavailable (HTTP ${r.status}). If the panel is restarting, please wait a few seconds.`;
+        } else {
+          msg = `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`;
+        }
+      } else {
+        msg = (trimmed ? trimmed.slice(0, 300) : '') || r.statusText;
+      }
+    }
+    throw new ApiError(r.status, msg);
+  }
   return data as T;
 }
 

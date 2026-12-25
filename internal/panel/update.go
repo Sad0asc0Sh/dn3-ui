@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -167,6 +168,81 @@ func (p *Panel) UpdateAvailable() (string, bool) {
 	return u.Latest, u.Latest != "" && newer(u.Latest, version.Version)
 }
 
+type updateStatus struct {
+	Running   bool   `json:"running"`
+	Step      string `json:"step,omitempty"` // "", "backup", "download", "verify", "restart", "error"
+	Target    string `json:"target,omitempty"`
+	Error     string `json:"error,omitempty"`
+	StartedAt int64  `json:"started_at,omitempty"`
+}
+
+// UpdateStatus returns a snapshot of the current self-update job state.
+func (p *Panel) UpdateStatus() updateStatus {
+	p.updMu.Lock()
+	defer p.updMu.Unlock()
+	return p.upd
+}
+
+func (p *Panel) setUpdateStep(step string) {
+	p.updMu.Lock()
+	p.upd.Step = step
+	p.updMu.Unlock()
+}
+
+func (p *Panel) setUpdateTarget(tag string) {
+	p.updMu.Lock()
+	p.upd.Target = tag
+	p.updMu.Unlock()
+}
+
+func (p *Panel) finishUpdateError(err error) {
+	p.updMu.Lock()
+	p.upd.Running = false
+	p.upd.Step = "error"
+	p.upd.Error = err.Error()
+	p.updMu.Unlock()
+}
+
+// StartUpdate begins a panel self-update in the background so the HTTP call returns immediately
+// instead of blocking behind reverse proxies or tearing down the connection on restart.
+func (p *Panel) StartUpdate() (updateStatus, error) {
+	if version.Docker() {
+		return updateStatus{}, errors.New(version.DockerUpdate)
+	}
+	p.updMu.Lock()
+	if p.upd.Running {
+		st := p.upd
+		p.updMu.Unlock()
+		return st, nil
+	}
+	p.upd = updateStatus{Running: true, Step: "backup", StartedAt: time.Now().Unix()}
+	st := p.upd
+	p.updMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		if err := p.applyUpdate(ctx, p.setUpdateStep); err != nil {
+			p.finishUpdateError(err)
+			if p.Log != nil {
+				p.Log.Error("panel update failed", "comp", "panel", "err", err)
+			}
+		}
+	}()
+	return st, nil
+}
+
+func checkWritableDir(dir string) error {
+	f, err := os.CreateTemp(dir, ".dns-ui-update-check-*")
+	if err != nil {
+		return fmt.Errorf("cannot write to %s (%w); if systemd uses ProtectSystem=strict, add ReadWritePaths=%s", dir, err, dir)
+	}
+	name := f.Name()
+	f.Close()
+	os.Remove(name)
+	return nil
+}
+
 // applyUpdate backs up, downloads the release binary for this machine, checks its SHA-256,
 // replaces the running binary and restarts. step reports progress.
 func (p *Panel) applyUpdate(ctx context.Context, step func(string)) error {
@@ -180,6 +256,14 @@ func (p *Panel) applyUpdate(ctx context.Context, step func(string)) error {
 	if !newer(r.Tag, version.Version) {
 		return errors.New("already on the newest version")
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := checkWritableDir(filepath.Dir(exe)); err != nil {
+		return err
+	}
+	p.setUpdateTarget(r.Tag)
 	step("backup")
 	bf, err := os.Create(p.Dir + "/" + BackupName(false))
 	if err != nil {
@@ -206,10 +290,6 @@ func (p *Panel) applyUpdate(ctx context.Context, step func(string)) error {
 	}
 	if sumURL == "" {
 		return errors.New("the release has no sha256sums.txt, so the download cannot be checked")
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
 	}
 	tmp := exe + ".new"
 	h := sha256.New()
@@ -245,7 +325,7 @@ func (p *Panel) applyUpdate(ctx context.Context, step func(string)) error {
 	}
 	p.DB.Audit(store.AuditEntry{Kind: "system", Event: "Panel updated", Details: version.Version + " to " + r.Tag})
 	step("restart")
-	p.requestRestart() // the nodes follow on their own (nodeupdate.go)
+	p.requestRestartAfter(1500 * time.Millisecond) // let polling receive "restart" and HTTP replies flush; nodes follow on their own (nodeupdate.go)
 	return nil
 }
 
